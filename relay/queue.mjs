@@ -241,7 +241,8 @@ export class FileQueue {
     let changed=false;
     for(const [taskId,cycle] of Object.entries(this.#state.book_cycles)) {
       const task=this.#state.book_tasks.find(task=>task.id===taskId);
-      const job=this.#state.jobs.find(job=>job.id===task?.job_id);
+      const job=this.#state.jobs.find(job=>job.id===task?.job_id)||
+        this.#state.request_receipts.find(r=>r.job.id===task?.job_id)?.job;
       const working=task?.state==='active'&&(!job||
         !(task.activity?.state==='finalized'&&this.#bookTurnReleased(job))&&
         (task.activity?.state==='processing'||this.#unfinishedBookTurns(task).length>0));
