@@ -242,7 +242,7 @@ test('read exposes categorical page state even when conversation messages are un
 function inspect({main='',user='',assistant='',generating=false,draft='',wrongPage=false,noMain=false,
                   unknownComposer=false,ambiguousComposer=false,noComposer=false,measureWaits=false,
                   mainEditable='',userEditable='',mainHidden='',userHidden='',
-                  stop=false,stopNoEffect=false,newerUser=false,documentState='complete',banner='',probeCounts={},send=false}={}) {
+                  stop=false,stopNoEffect=false,newerUser=false,documentState='complete',banner='',probeCounts={},send=false,returnContext=false}={}) {
   const editor={id:unknownComposer?'unrecognized-editor':'prompt-textarea',
     innerText:draft,textContent:draft,isConnected:true,
     getBoundingClientRect:()=>({width:300,height:40}),matches:()=>false,getAttribute:()=>null,closest:()=>null};
@@ -297,7 +297,7 @@ function inspect({main='',user='',assistant='',generating=false,draft='',wrongPa
       if(selector==='[data-message-author-role="user"]')
         return [...(user||userEditable||userHidden?[userNode]:[]),...(newerUser?[extraUser]:[])];
       if(selector==='[data-message-author-role="assistant"]')return assistant?[assistantNode]:[];
-      if(selector==='[data-message-author-role="user"],[data-message-author-role="assistant"]')
+      if(selector==='[data-message-author-role="user"],[data-message-author-role="assistant"]'||selector==='[data-message-author-role]')
         return [...(user||userEditable||userHidden?[userNode]:[]),...(newerUser?[extraUser]:[]),
           ...(assistant?[assistantNode]:[])];
       if(selector.includes('stop-button'))return stopVisible?[stopButton]:[];
@@ -310,6 +310,7 @@ function inspect({main='',user='',assistant='',generating=false,draft='',wrongPa
     globalThis:null,URL:globalThis.URL,setTimeout:fn=>{waitCalls++;queueMicrotask(fn);return 1;}};
   context.globalThis=context;
   runInNewContext(driver,context,{timeout:2000});
+  if(returnContext)return context;
   if(send)return context.chatGPTLauncherRun({action:'continue',prompt:'fixture',effort:'auto'});
   if(stop)return context.chatGPTLauncherStopBook({action:'book_stop',after_job_id:ID})
     .then(result=>({...result,stop_clicks:stopClicks}));
@@ -484,6 +485,76 @@ test('marker only in unsent editor, absent content or unrendered page is NEVER s
   }
 });
 
+
+
+test('empty main document reads and reconciles only a visible exact authorized conversation context',async t=>{
+  const background=await readFile(new globalThis.URL('../extension/background.js',import.meta.url),'utf8');
+  const marker='job_id='+ID;
+  function browser({child={},denied=false,omitted=false,topBusy=false,other=false,hidden=false,duplicate=false,wrongMarker=false}={}) {
+    const top=inspect({returnContext:true,generating:topBusy,probeCounts:{iframe:1}});
+    const content=inspect({returnContext:true,noComposer:true,user:'Delivered '+(wrongMarker?'different':marker),
+      assistant:'Finished answer',...child});
+    top.window.top=top.window;
+    content.window.top=top.window;
+    content.window.parent=top.window;
+    content.window.frameElement={isConnected:true,getBoundingClientRect:()=>({width:hidden?0:800,height:500})};
+    if(other) content.window.location.href='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555?private=secret';
+    const frames=[{frameId:0,documentId:'top-doc',context:top},{frameId:3,documentId:'child-doc',context:content}];
+    if(duplicate) frames.push({...frames[1],frameId:4,documentId:'duplicate-doc'});
+    const calls=[];
+    const listener={addListener(){}};
+    const chrome={storage:{local:{get:async()=>({}),set:async()=>{}}},
+      runtime:{onInstalled:listener,onStartup:listener,onMessage:listener},
+      alarms:{clear:async()=>{},create:async()=>{},onAlarm:listener},
+      tabs:{query:async()=>[{id:1,url:URL,status:'complete'}],get:async()=>({id:1,url:URL,status:'complete'}),
+        update:async()=>{},create:async()=>{throw Error('must not create a tab');}},
+      scripting:{executeScript:async params=>{
+        calls.push(params);
+        if(params.target.allFrames&&denied) throw Error('Cannot access private origin https://secret.invalid/path?secret=1');
+        const selected=params.target.allFrames?(omitted?frames.slice(0,1):frames):
+          params.target.documentIds?frames.filter(f=>params.target.documentIds.includes(f.documentId)):frames.slice(0,1);
+        return Promise.all(selected.map(async ({context,...identity})=>{
+          if(params.files){runInNewContext(driver,context);return identity;}
+          const fn=runInNewContext('('+params.func.toString()+')',context);
+          return {...identity,result:await fn(...(params.args||[]))};
+        }));
+      }}};
+    const sandbox={chrome,URL:globalThis.URL,Date,AbortController,setTimeout,clearTimeout};
+    runInNewContext(background,sandbox);
+    return {read:()=>sandbox.execute({action:'read',chat_url:URL}),
+      reconcile:()=>sandbox.execute({action:'reconcile',chat_url:URL,verify_job_id:ID}),calls};
+  }
+  const f=browser();
+  const read=await f.read();
+  assert.equal(read.last_user_text,'Delivered '+marker);
+  assert.equal(read.reply_text,'Finished answer');
+  assert.equal(read.reply_generating,false);
+  const proof=await f.reconcile();
+  assert.equal(proof.delivery_evidence,'sent');
+  assert.equal(proof.evidence_kind,'user_message_marker');
+  assert.equal(proof.execution_evidence,'page_completed');
+  assert.equal(proof.chat_url,URL);
+  assert.doesNotMatch(JSON.stringify(proof),/Finished answer|Delivered job_id/);
+  assert.ok(f.calls.some(c=>c.target.allFrames&&c.func),'inspect accessible contexts via Chrome');
+  assert.ok(f.calls.some(c=>c.target.documentIds?.includes('child-doc')&&c.files),'run the existing driver only in the selected document');
+  assert.ok(f.calls.filter(c=>c.target.allFrames).every(c=>!c.files),'all-frames injection is categorical only');
+  for(const options of [
+    {denied:true},{omitted:true},{child:{user:'',assistant:''}},{child:{assistant:''}},
+    {topBusy:true},{child:{generating:true}},{other:true},{hidden:true},{duplicate:true},{wrongMarker:true}
+  ]) {
+    const negative=browser(options);
+    const result=await negative.reconcile();
+    assert.equal(result.execution_evidence,'unknown',JSON.stringify(options));
+    assert.doesNotMatch(JSON.stringify(result),/secret\.invalid|private=secret|Finished answer/);
+    if(options.denied||options.omitted||options.other||options.hidden||options.duplicate) {
+      const r=await negative.read();
+      assert.equal(r.reply_text,null,JSON.stringify(options));
+      assert.doesNotMatch(JSON.stringify(r),/private=secret|secret\.invalid/);
+    }
+  }
+  const active=await browser({topBusy:true}).read();
+  assert.equal(active.reply_generating,true,'root Stop still applies to an answer in another context');
+});
 
 test('unavailable conversation is categorical, never submitted or treated as completed',async()=>{
   for(const banner of ['Не удалось загрузить этот разговор ChatGPT','Unable to load conversation']) {

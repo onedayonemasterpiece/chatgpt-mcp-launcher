@@ -521,9 +521,10 @@
     // Reads only the last ChatGPT reply of this conversation; never types or clicks.
     if (!job || job.action!=='read') return {status:'failed',message:'Invalid job'};
     if (!isConversationUrl(window.location.href)) return {status:'blocked',message:'Not on a ChatGPT conversation URL'};
-    await waitForComposer(); // the composer appearing means the conversation has rendered
-    // A freshly opened tab can take a long time to load the conversation history.
+    // A message-bearing document may not contain the composer's frame.
     const anyMessage=()=>document.querySelectorAll('[data-message-author-role]').length>0;
+    if(!anyMessage())await waitForComposer();
+    // A freshly opened tab can take a long time to load the conversation history.
     for (let i=0;i<120 && !anyMessage();i++) await sleep(500);
     await sleep(1000);
     const text=lastReply();
