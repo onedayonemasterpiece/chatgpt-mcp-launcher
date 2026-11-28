@@ -194,20 +194,89 @@ async function openChatTab(job,{fresh=false}={}) {
 function driverScript() {
   return BOOT_BUILD?.driver_file && /^page-driver-[a-f0-9]{40}\.js$/.test(BOOT_BUILD.driver_file) ? BOOT_BUILD.driver_file : 'page-driver.js';
 }
+// Serialized by Chrome in the existing isolated world. No text or URLs leave a context.
+function conversationContext(expected) {
+  const u=new URL(window.location.href);
+  if(u.origin!=='https://chatgpt.com')return {kind:'other-origin'};
+  const kind=u.origin+u.pathname.replace(/\/+$/,'')===expected?'exact':'other-chatgpt';
+  let shown=true;
+  try {
+    for(let w=window;w!==w.top;w=w.parent) {
+      const el=w.frameElement;
+      const rect=el?.getBoundingClientRect(),style=el&&w.parent.getComputedStyle(el);
+      if(!el?.isConnected||!rect?.width||!rect?.height||style.visibility==='hidden'||style.display==='none') {
+        shown=false;break;
+      }
+    }
+  } catch {shown=false;}
+  const selector='[data-message-author-role]',roots=[document];
+  for(const root of roots)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
+  return {kind,shown,ready:document.readyState,roles:document.querySelectorAll(selector).length,
+    shadows:roots.length-1,shadowRoles:roots.slice(1).reduce((n,r)=>n+r.querySelectorAll(selector).length,0)};
+}
 async function runDriver(script,tab,payload) {
   const sending=['start','continue'].includes(payload.action);
   // Reuse the relay's 15-minute claim lifetime; a late script cannot send expired work.
   if(sending)payload={...payload,claimed_at:payload.claimed_at||new Date().toISOString()};
-  const invoke=async()=>{
-    try {
-      await chrome.scripting.executeScript({target:{tabId:tab.id},files:[script]});
-      const [result]=await chrome.scripting.executeScript({target:{tabId:tab.id},
-        func:async payload=>payload.action==='probe' ? globalThis.chatGPTLauncherProbe() :
+  const invokeAt=async(target,expected=null)=>{
+    await chrome.scripting.executeScript({target,files:[script]});
+    const [result]=await chrome.scripting.executeScript({target,
+      func:async (payload,expected)=>{
+        const matches=()=>{
+          try {
+            return [window,window.top].every(w=>{
+              const u=new URL(w.location.href);
+              return u.origin+u.pathname.replace(/\/+$/,'')===expected;
+            });
+          } catch {return false;}
+        };
+        if(expected&&!matches())return null;
+        const result=await (payload.action==='probe' ? globalThis.chatGPTLauncherProbe() :
           payload.action==='read' ? globalThis.chatGPTLauncherRead(payload) :
           payload.action==='reconcile' ? globalThis.chatGPTLauncherReconcile(payload) :
           payload.action==='book_stop' ? globalThis.chatGPTLauncherStopBook(payload) :
-          globalThis.chatGPTLauncherRun(payload),args:[payload]});
-      return result;
+          globalThis.chatGPTLauncherRun(payload));
+        return !expected||matches()?result:null;
+      },args:expected?[payload,expected]:[payload]});
+    return result;
+  };
+  const invoke=async()=>{
+    try {
+      const target={tabId:tab.id},top=await invokeAt(target),observed=top?.result;
+      if(!['read','reconcile'].includes(payload.action)||observed?.status!=='read'||
+        observed.page_state?.user_messages!==0||observed.page_state?.assistant_messages!==0||
+        !sameConversationUrl(observed.chat_url,payload.chat_url||tab.url))return top;
+      // The known-active incident had a composer but no message roles in the main document.
+      // Chrome enforces existing host permissions; never request additional access.
+      let detail='context inspection unavailable';
+      try {
+        const frames=await chrome.scripting.executeScript({target:{...target,allFrames:true},
+          func:conversationContext,args:[observed.chat_url]});
+        const contexts=frames.filter(f=>f.result);
+        detail='contexts='+contexts.length+' [frame:kind/ready/visible/roles/shadows/shadow_roles] '+
+          contexts.slice(0,4).map(({frameId,result:r})=>
+            [frameId,r.kind,r.ready||'-',r.shown??'-',r.roles??'-',r.shadows??'-',r.shadowRoles??'-'].join('/')).join(', ');
+        // Do not infer completion from counts, or mix messages from different documents.
+        const candidates=contexts.filter(f=>f.result.kind==='exact'&&f.result.shown&&f.result.roles>0);
+        if(contexts.some(f=>f.frameId===0&&f.result.kind==='exact')&&candidates.length===1&&candidates[0].documentId) {
+          const selected=await invokeAt({...target,documentIds:[candidates[0].documentId]},observed.chat_url);
+          const r=selected?.result;
+          if(r?.status==='read'&&r.chat_url===observed.chat_url) {
+            if(observed.page_state.answering) {
+              r.page_state.answering=true;
+              if(payload.action==='read')r.reply_generating=true;
+              else if(r.execution_evidence==='page_completed') {
+                r.execution_evidence='unknown';
+                r.message='Job marker observed; main frame still generating';
+              }
+            }
+            r.message+='; selected frame '+candidates[0].frameId+'; '+detail;
+            return selected;
+          }
+        }
+      } catch {detail+='; no additional readable context';}
+      observed.message+='; '+detail;
+      return top;
     } catch(error) {
       let context='tab unavailable';
       try {
