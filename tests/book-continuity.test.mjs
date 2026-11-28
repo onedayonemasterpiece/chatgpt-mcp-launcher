@@ -17,6 +17,24 @@ const THREAD='https://mira-projects.slack.com/archives/C0C8RT9JB2P/p179286877143
 const CONTINUE='Продолжай. Сначала book_ingest(status) по указанному ingestion_id. Принятые страницы не повторяй.';
 const DEVICE='test-device-token-00000000000000000000';
 
+test('archived completed reader clears a fully served rest before its next book',async t=>{
+  const f=await fixture(t);const first=await f.start([{ingestion_id:ING1},{ingestion_id:ING2}]);
+  await f.deliver(first);await f.q.modelReport({job_id:first.job_id,status:'done'});
+  await f.activity(first,'finalized');
+  const saved=JSON.parse(await readFile(f.file,'utf8'));
+  const old=saved.jobs.find(j=>j.id===first.job_id);
+  saved.jobs=saved.jobs.filter(j=>j.id!==first.job_id);
+  saved.request_receipts.push({device_id:old.device_id,request_id:old.request_id,
+    action:old.action,job:{...old,archived:true}});
+  saved.book_cycles[first.job_id]={started_at:f.now()-4*60*60_000,resume_at:null};
+  await writeFile(f.file,JSON.stringify(saved));f.advance(24*60*60_000);
+  const restored=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});await restored.initialize();
+  await restored.tick();
+  const next=await restored.claim('desktop');
+  assert.equal(next?.book_index,1,'archival does not turn a completed reader into working time');
+  assert.match(next.prompt,new RegExp(ING2));
+});
+
 test('a legacy device cycle preserves work start and assigned rest for every existing window',async t=>{
   const f=await fixture(t,{random:()=>0});
   const first=await f.start([{ingestion_id:ING1}],'legacy-first');
