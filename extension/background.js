@@ -218,8 +218,11 @@ async function runDriver(script,tab,payload) {
   const sending=['start','continue'].includes(payload.action);
   // Reuse the relay's 15-minute claim lifetime; a late script cannot send expired work.
   if(sending)payload={...payload,claimed_at:payload.claimed_at||new Date().toISOString()};
+  let waiting;
   const invokeAt=async(target,expected=null)=>{
+    waiting=expected?'selected context driver injection':'main driver injection';
     await chrome.scripting.executeScript({target,files:[script]});
+    waiting=expected?'selected context driver result':'main driver result';
     const [result]=await chrome.scripting.executeScript({target,
       func:async (payload,expected)=>{
         const matches=()=>{
@@ -250,6 +253,7 @@ async function runDriver(script,tab,payload) {
       // Chrome enforces existing host permissions; never request additional access.
       let detail='context inspection unavailable';
       try {
+        waiting='context inspection (main returned no message roles)';
         const frames=await chrome.scripting.executeScript({target:{...target,allFrames:true},
           func:conversationContext,args:[observed.chat_url]});
         const contexts=frames.filter(f=>f.result);
@@ -280,6 +284,7 @@ async function runDriver(script,tab,payload) {
     } catch(error) {
       let context='tab unavailable';
       try {
+        waiting='tab error diagnostics';
         const current=await chrome.tabs.get(tab.id),url=new URL(current.url);
         const origin=url.origin==='https://chatgpt.com'?'chatgpt':'external';
         context=`tab origin=${origin}, status=${['loading','complete'].includes(current.status)?current.status:'unknown'}`;
@@ -295,7 +300,7 @@ async function runDriver(script,tab,payload) {
       timer=setTimeout(()=>reject(new Error(sending ?
         'Browser send timed out; delivery remains unconfirmed; do not resend' : payload.action==='book_stop' ?
         'Book Stop observation timed out; outcome unconfirmed' :
-        'Read-only browser inspection timed out; no prompt submitted')),sending?900000:180000);
+        `Read-only browser inspection timed out; no prompt submitted; waiting for ${waiting}`)),sending?900000:180000);
     })]);
   } finally {clearTimeout(timer);}
 }
