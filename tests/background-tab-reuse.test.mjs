@@ -115,6 +115,27 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
   });
 }
 
+test('read-only deadline identifies the outstanding Chrome operation',async()=>{
+  for(const [hangAt,operation] of [[1,'main driver injection'],
+    [2,'main driver result'],[3,'context inspection (main returned no message roles)']]) {
+    const f=fixture([{id:21,url:CHAT}],{hangAt,driverResults:[{
+      status:'read',chat_url:CHAT,page_state:{user_messages:0,assistant_messages:0},
+      message:'The conversation text is not readable on this page',
+    }]});
+    const pending=f.sandbox.runDriver('page-driver.js',{id:21,url:CHAT},
+      {action:'read',chat_url:CHAT});
+    for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await Promise.resolve();
+    assert.equal(f.calls.injections.length,hangAt);
+    f.fireDeadline();
+    await assert.rejects(pending,error=>{
+      assert.match(error.message,/Read-only browser inspection timed out; no prompt submitted/);
+      assert.ok(error.message.includes(operation),error.message);
+      return true;
+    });
+    f.releaseScript();
+  }
+});
+
 test('all Chrome calls are bounded; send timeouts preserve unknown delivery and release polling',async()=>{
   for(const action of ['probe','start','continue']) {
     const f=fixture([{id:21,url:CHAT}],{hangAt:1});
