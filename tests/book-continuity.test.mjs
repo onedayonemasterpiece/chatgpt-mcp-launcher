@@ -198,6 +198,24 @@ test('queue compaction retains the active book current final receipt',async t=>{
   assert.equal((JSON.parse(await readFile(f.file,'utf8'))).jobs.length,500);
 });
 
+test('RKB finalized book advances after an archived infrastructure-blocked turn',async t=>{
+  const f=await fixture(t);const first=await f.start([{ingestion_id:ING1},{ingestion_id:ING2}]);
+  await f.deliver(first);await f.q.modelReport({job_id:first.job_id,status:'blocked',summary:'Target warming'});
+  const state=JSON.parse(await readFile(f.file,'utf8'));
+  const job=state.jobs.find(j=>j.id===first.job_id);
+  state.jobs=state.jobs.filter(j=>j.id!==job.id);
+  const {prompt,handoff_prefix,model_summary,model_progress,...receipt}=job;
+  state.request_receipts.push({device_id:job.device_id,request_id:job.request_id,
+    action:job.action,job:{...receipt,archived:true}});
+  await writeFile(f.file,JSON.stringify(state));
+  const restored=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});await restored.initialize();
+  await restored.bookActivity({book_task_id:first.job_id,state:'finalized',next_action:'done',accepted_pages:132});
+  await restored.tick();
+  const next=await restored.claim('desktop');
+  assert.equal(next?.action,'start');assert.equal(next?.book_index,1);
+  assert.equal(next?.book_task_id,first.job_id);
+});
+
 test('a pruned final book receipt still drives the existing ordinary handoff',async t=>{
   for(const terminal of ['failed','blocked','unknown','safety']) await t.test('archived '+terminal,async t=>{
     const blocked=terminal!=='failed';
