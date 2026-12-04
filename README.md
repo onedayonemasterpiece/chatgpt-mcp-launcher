@@ -206,3 +206,10 @@ RKB требует `X-RKB-Service: launcher-import-watch`,
 сервисного доступа по loopback, двух параллельных **разных** книг,
 полного перехода и однократных Slack-уведомлений. Успешный `npm test`
 сам по себе не является live-приёмкой.
+
+
+Temporary allocation incident override: `LAUNCHER_BOOK_WORK_HOURS=6` extends only
+the existing reader work window. The default remains three hours. Existing issued
+turns, assigned 35–90 minute rests, accepted pages and pause timestamps are retained.
+Remove this environment override when the incident ends; it is unrelated to the
+Kaggle notebook lifetime or PostgreSQL writer ownership.

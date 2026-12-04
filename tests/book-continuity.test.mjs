@@ -59,13 +59,13 @@ test('a legacy device cycle preserves work start and assigned rest for every exi
 });
 
 
-async function fixture(t,{random=Math.random,bookConcurrency=4}={}) {
+async function fixture(t,{random=Math.random,bookConcurrency=4,bookWorkMs}={}) {
   const dir=await mkdtemp(join(tmpdir(),'launcher-book-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,'queue.json');
   let time=Date.parse('2026-10-30T06:00:00Z');
   const now=()=>time;
-  const q=new FileQueue(file,{desktop:DEVICE},{now,random,bookConcurrency});
+  const q=new FileQueue(file,{desktop:DEVICE},{now,random,bookConcurrency,...(bookWorkMs===undefined?{}:{bookWorkMs})});
   await q.initialize();
   const start=async(books=[{ingestion_id:ING1}],request_id='books-1')=>q.enqueue({
     action:'start',request_id,prompt:'Начни импорт первой книги.',
@@ -1107,4 +1107,24 @@ test('zero book capacity pauses new delivery and preserves sent jobs and rest cl
   const resumed=new FileQueue(f.file,{desktop:DEVICE},{now:f.now,bookConcurrency:2});
   await resumed.initialize();
   assert.equal((await resumed.claim('desktop')).id,second.job_id);
+});
+
+
+test('temporary six-hour reader window continues at three hours and rests at six',async t=>{
+  const f=await fixture(t,{random:()=>0,bookWorkMs:6*60*60_000});
+  const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  await f.activity(first,'processing');
+  f.advance(3*60*60_000);
+  await f.q.modelReport({job_id:first.job_id,status:'done'});
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
+  const next=await f.q.claim('desktop');
+  assert.equal(next?.book_task_id,first.job_id,'temporary override does not rest after three hours');
+  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
+  await f.q.modelReport({job_id:next.id,status:'started'});
+  f.advance(3*60*60_000);
+  await f.q.modelReport({job_id:next.id,status:'done'});
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),16);await f.q.tick();
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+35*60_000).toISOString());
+  assert.equal(await f.q.claim('desktop'),null);
 });
