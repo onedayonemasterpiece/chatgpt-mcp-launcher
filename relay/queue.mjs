@@ -195,7 +195,7 @@ export class FileQueue {
   #serial = Promise.resolve();
   // silenceMs: no report from the agent for this long after started/progress
   // means "unconfirmed"; confirmMs: the same for a sent prompt never confirmed.
-  constructor(file, devices, {now=()=>Date.now(),random=Math.random,silenceMs=30*60_000,confirmMs=10*60_000,seal=null,bookConcurrency=BOOK_CONCURRENCY}={}) {
+  constructor(file, devices, {now=()=>Date.now(),random=Math.random,silenceMs=30*60_000,confirmMs=10*60_000,seal=null,bookConcurrency=BOOK_CONCURRENCY,bookWorkMs=BOOK_WORK_MS}={}) {
     if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>5)throw Error('book concurrency must be0–5');
     this.bookConcurrency=bookConcurrency;
     this.file = file;
@@ -208,6 +208,8 @@ export class FileQueue {
     this.deviceObservations = new Map();
     this.lastPersistedHeartbeat = new Map();
     this.seenThisProcess = new Set();
+    if(!Number.isFinite(bookWorkMs)||bookWorkMs<=0)throw Error('Invalid book work window');
+    this.bookWorkMs=bookWorkMs;
     this.verifiedThisProcess = new Set();
   }
   #restUntil(taskId,now=this.now()) {
@@ -219,7 +221,7 @@ export class FileQueue {
       !this.activeBooks().some(t=>t.book_task_id===taskId))return true;
     const cycle=this.#state.book_cycles[taskId];
     return !!cycle && (cycle.resume_at>now ||
-      (!cycle.resume_at && now-cycle.started_at>=BOOK_WORK_MS));
+      (!cycle.resume_at && now-cycle.started_at>=this.bookWorkMs));
   }
   #bookTurnReleased(job) {
     const task=this.#state.book_tasks.find(t=>t.id===job.book_task_id);
@@ -254,7 +256,7 @@ export class FileQueue {
       }
       if(cycle.resume_at) {
         if(now>=cycle.resume_at) {delete this.#state.book_cycles[taskId];changed=true;}
-      } else if(now-cycle.started_at>=BOOK_WORK_MS) {
+      } else if(now-cycle.started_at>=this.bookWorkMs) {
         for(const job of this.#state.jobs) if(job.book_task_id===taskId&&
           ['start','continue'].includes(job.action)&&job.status==='queued') {
           Object.assign(job,{status:'expired',reported_at:iso(now),

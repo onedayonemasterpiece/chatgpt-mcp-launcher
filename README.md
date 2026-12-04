@@ -214,3 +214,10 @@ RKB требует `X-RKB-Service: launcher-import-watch`,
 ### Browser dispatch lifetime
 
 A Chrome call that never returns cannot hold the device queue forever: send actions use the relay’s existing 15-minute claim lifetime. A timed-out send remains unconfirmed and is not automatically resent. The page driver checks the same claim time before every submission, so a delayed old script cannot click Send after the queue has moved on.
+
+
+Temporary allocation incident override: `LAUNCHER_BOOK_WORK_HOURS=6` extends only
+the existing reader work window. The default remains three hours. Existing issued
+turns, assigned 35–90 minute rests, accepted pages and pause timestamps are retained.
+Remove this environment override when the incident ends; it is unrelated to the
+Kaggle notebook lifetime or PostgreSQL writer ownership.
