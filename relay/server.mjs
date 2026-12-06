@@ -182,6 +182,8 @@ export function bookNoticeText(task) {
     '; '+bookAndId+
     '; last_operation_at='+(task.last_operation_at||'null')+
     '; accepted_pages='+(task.accepted_pages??'unknown')+
+    '; completed_pages='+(task.completed_pages??'unknown')+
+    '; last_completed_page_at='+(task.last_completed_page_at||'null')+
     '; new_chats_without_progress='+task.no_progress_new_chats+
     '; '+(task.terminal_summary||'');
 }
