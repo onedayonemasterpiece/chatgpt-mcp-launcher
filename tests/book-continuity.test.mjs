@@ -17,6 +17,25 @@ const THREAD='https://mira-projects.slack.com/archives/C0C8RT9JB2P/p179286877143
 const CONTINUE='Продолжай. Сначала book_ingest(status) по указанному ingestion_id. Принятые страницы не повторяй.';
 const DEVICE='test-device-token-00000000000000000000';
 
+test('book power follows complete TEXT/SEM growth, not launches or status traffic',async t=>{
+  const f=await fixture(t,{bookConcurrency:5});const first=await f.start();await f.deliver(first);
+  const sample=async(completed_pages,accepted_pages=completed_pages)=>f.q.bookActivity({
+    book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(f.now()).toISOString(),accepted_pages,completed_pages});
+  await sample(0);assert.equal(f.q.bookPower().productive_books,0);
+  await sample(0,4);assert.equal(f.q.bookPower().productive_books,0,'TEXT alone is not complete');
+  await sample(4);assert.equal(f.q.bookPower().productive_books,1);
+  assert.equal(f.q.bookPower().target_books,5);
+  f.advance(20*60_000+1);await sample(4);
+  assert.equal(f.q.bookPower().productive_books,0,'status refresh does not renew page production');
+  const notices=f.q.pendingBookNotices().filter(n=>n.kind==='no_progress');
+  assert.equal(notices.length,1,'existing notice reports loss of complete-page production');
+  await sample(4);assert.equal(f.q.pendingBookNotices().filter(n=>n.kind==='no_progress').length,1);
+  await sample(5);assert.equal(f.q.bookPower().productive_books,1);
+  assert.equal(f.q.pendingBookNotices().filter(n=>n.kind==='no_progress').length,0);
+  await f.activity(first,'finalized');assert.equal(f.q.bookPower().productive_books,0,'a completed book is not a working slot');
+});
+
 test('archived completed reader clears a fully served rest before its next book',async t=>{
   const f=await fixture(t);const first=await f.start([{ingestion_id:ING1},{ingestion_id:ING2}]);
   await f.deliver(first);await f.q.modelReport({job_id:first.job_id,status:'done'});
