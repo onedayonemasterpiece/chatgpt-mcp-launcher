@@ -1165,3 +1165,24 @@ test('temporary six-hour reader window continues at three hours and rests at six
   assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+35*60_000).toISOString());
   assert.equal(await f.q.claim('desktop'),null);
 });
+
+ test('page silence uses complete-page growth, not repeated RKB operations',async t=>{
+  for(const grows of [false,true]) {
+    const f=await fixture(t);
+    const first=await f.start();await f.deliver(first);
+    await f.q.modelReport({job_id:first.job_id,status:'started'});
+    const activity=completed_pages=>f.q.bookActivity({book_task_id:first.job_id,state:'staged',
+      next_action:'continue_pages',last_operation_at:new Date(f.now()).toISOString(),
+      accepted_pages:20,completed_pages,next_cursor:'20'});
+    await activity(10);
+    f.advance(21*60_000);
+    await activity(grows?11:10);await f.q.tick();
+    const next=await f.q.claim('desktop');
+    if(grows)assert.equal(next,null,'new complete page keeps its reader');
+    else {
+      assert.equal(next?.action,'start','operations without complete pages do not postpone takeover');
+      assert.equal(next.handoff_reason,'book_silent');
+      assert.equal(next.previous_chat_url,CHAT);
+    }
+  }
+});
