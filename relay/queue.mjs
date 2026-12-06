@@ -1238,7 +1238,7 @@ export class FileQueue {
           await this.#recordBookSafetyFailure(task,job,data.summary,this.now());
       }
       // The conversation answering is proof the prompt arrived: no more uncertainty.
-      if(['claimed','needs_review','failed'].includes(job.status)) {
+      if(['claimed','needs_review','failed','blocked'].includes(job.status)) {
         Object.assign(job,{status:'sent',timed_out:false,reported_at:job.reported_at||now,
           message:'Delivery confirmed by ChatGPT itself via chatgpt_report'});
         this.#markDelivered(job);
