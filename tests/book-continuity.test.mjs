@@ -17,6 +17,25 @@ const THREAD='https://mira-projects.slack.com/archives/C0C8RT9JB2P/p179286877143
 const CONTINUE='Продолжай. Сначала book_ingest(status) по указанному ingestion_id. Принятые страницы не повторяй.';
 const DEVICE='test-device-token-00000000000000000000';
 
+test('model callback proves delivery after a browser composer block without a resend',async t=>{
+  const f=await fixture(t);const first=await f.start();
+  const claimed=await f.q.claim('desktop');
+  await f.q.report('desktop',{job_id:claimed.id,status:'blocked',
+    message:'Composer contents changed before submission; draft left for manual review',
+    page_state:{url_kind:'home',composer_text:'our_prompt',answering:false,user_messages:0,assistant_messages:0}});
+  const before=JSON.parse(await readFile(f.file,'utf8'));
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const after=JSON.parse(await readFile(f.file,'utf8'));
+  assert.equal(f.q.status(first.job_id).status,'sent','the exact conversation callback proves delivery');
+  assert.equal(f.q.status(first.job_id).model_status,'started');
+  assert.equal(after.jobs.length,before.jobs.length,'no replacement or resend is created');
+  const cycle=after.book_cycles[first.job_id];
+  assert.equal(cycle.started_at,f.now(),'start the existing work clock on proved delivery');
+  f.advance(60_000);await f.q.modelReport({job_id:first.job_id,status:'progress'});
+  assert.deepEqual(JSON.parse(await readFile(f.file,'utf8')).book_cycles[first.job_id],cycle,
+    'later callbacks preserve the existing work clock');
+});
+
 test('book power follows complete TEXT/SEM growth, not launches or status traffic',async t=>{
   const f=await fixture(t,{bookConcurrency:5});const first=await f.start();await f.deliver(first);
   const sample=async(completed_pages,accepted_pages=completed_pages)=>f.q.bookActivity({
