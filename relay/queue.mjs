@@ -947,8 +947,13 @@ export class FileQueue {
       if(data.last_operation_at!=null&&!stamp)throw Error('Invalid RKB last_operation_at');
       const previous=task.activity?.last_operation_at||null;
       const unchanged=stamp===previous&&data.accepted_pages===task.activity?.accepted_pages;
-      if(Number.isInteger(data.accepted_pages)&&Number.isInteger(task.activity?.accepted_pages)&&
-        data.accepted_pages>task.activity.accepted_pages) {
+      const measured=Number.isInteger(data.completed_pages)&&data.completed_pages>=0;
+      const completed=measured?data.completed_pages:task.activity?.completed_pages;
+      const growing=measured&&Number.isInteger(task.activity?.completed_pages)&&completed>task.activity.completed_pages;
+      const observedAt=task.activity?.page_progress_observed_at||new Date(this.now()).toISOString();
+      const completedAt=growing?new Date(this.now()).toISOString():task.activity?.last_completed_page_at||null;
+      if(growing||(!Number.isInteger(completed)&&Number.isInteger(data.accepted_pages)&&
+        Number.isInteger(task.activity?.accepted_pages)&&data.accepted_pages>task.activity.accepted_pages)) {
         task.no_progress_new_chats=0;
         task.no_progress_alert_id=null;
         task.no_progress_notified_id=null;
@@ -959,8 +964,13 @@ export class FileQueue {
       task.activity={state,next_action:state==='unavailable'?null:data.next_action,
         last_operation_at:stamp&&(!previous||stamp>previous)?stamp:previous,
         accepted_pages:Number.isInteger(data.accepted_pages)?data.accepted_pages:(task.activity?.accepted_pages??null),
+        ...(Number.isInteger(completed)?{completed_pages:completed,page_progress_observed_at:observedAt,
+          last_completed_page_at:completedAt}:{}),
         next_cursor:typeof data.next_cursor==='string'?data.next_cursor:null,
         checked_at:new Date(this.now()).toISOString()};
+      if(Number.isInteger(completed)&&!['finalized','failed'].includes(state)&&!this.#bookPaused(task.id,this.now())&&
+        this.now()-Date.parse(completedAt||observedAt)>=BOOK_SILENCE_MS&&!task.no_progress_alert_id)
+        task.no_progress_alert_id=randomUUID();
       // Reuse exact-turn DOM completion proof; no callback is invented and
       // an unfinished answer never releases the existing reader.
       if(stamp&&unchanged&&state==='staged'&&current?.status==='sent'&&
@@ -978,6 +988,14 @@ export class FileQueue {
   activeBooks() {
     return this.#state.book_tasks.filter(t=>t.state==='active').slice(0,this.bookConcurrency)
       .map(t=>({book_task_id:t.id,ingestion_id:t.books[t.index].ingestion_id}));
+  }
+  bookPower() {
+    const now=this.now();
+    const productive=this.#state.book_tasks.filter(t=>t.state==='active'&&!this.#bookPaused(t.id,now)&&
+      ['staged','processing'].includes(t.activity?.state)&&t.activity.completed_pages>0&&
+      now-Date.parse(t.activity.checked_at||'')<=7*60_000&&
+      now-Date.parse(t.activity?.last_completed_page_at||'')<BOOK_SILENCE_MS);
+    return {target_books:this.bookConcurrency,productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
   }
   async closeRetiredBookChats() {
     return this.#run(async()=>{
@@ -1012,6 +1030,7 @@ export class FileQueue {
       current_job_id:task.job_id,last_operation_at:task.activity?.last_operation_at||null,
       activity_state:task.activity?.state||null,next_action:task.activity?.next_action||null,
       accepted_pages:task.activity?.accepted_pages??null,next_cursor:task.activity?.next_cursor||null,
+      completed_pages:task.activity?.completed_pages??null,last_completed_page_at:task.activity?.last_completed_page_at||null,
       no_progress_new_chats:task.no_progress_new_chats||0,
       terminal_summary:task.terminal_summary||null,last_enqueue_error:task.last_enqueue_error||null,
       rest_until:task.state==='active'?this.#restUntil(task.id):null};
