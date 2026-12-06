@@ -17,6 +17,36 @@ const THREAD='https://mira-projects.slack.com/archives/C0C8RT9JB2P/p179286877143
 const CONTINUE='Продолжай. Сначала book_ingest(status) по указанному ingestion_id. Принятые страницы не повторяй.';
 const DEVICE='test-device-token-00000000000000000000';
 
+test('a completed book rollover without its new address starts the next reader without targeting the old chat',async t=>{
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
+  await f.activity(first);await f.q.modelReport({job_id:first.job_id,status:'done'});
+  const saved=JSON.parse(await readFile(f.file,'utf8'));saved.chats=[];
+  await writeFile(f.file,JSON.stringify(saved));
+  const q=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});await q.initialize();
+  const activity=pages=>q.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(f.now()).toISOString(),accepted_pages:pages,next_cursor:String(pages)});
+  await activity(15);await q.tick();
+  const rollover=await q.claim('desktop');
+  assert.equal(rollover.delivery_action,'start');
+  await q.report('desktop',{job_id:rollover.id,status:'blocked',
+    message:'Composer contents changed before submission; draft left for manual review',
+    page_state:{url_kind:'home',composer_text:'our_prompt',answering:false,user_messages:0,assistant_messages:0}});
+  await q.modelReport({job_id:rollover.id,status:'started'});
+  await activity(18);await q.tick();
+  assert.equal(await q.claim('desktop'),null,'a running reader must not be replaced');
+  await assert.rejects(q.enqueue({action:'continue',chat_url:CHAT,prompt:'Do not resend',request_id:'manual'}),
+    /new chat address still needs review/,'the generic uncertain-address fence stays intact');
+  f.advance(21*60_000); // The existing replacement throttle has elapsed during this reader.
+  await q.modelReport({job_id:rollover.id,status:'blocked',summary:'MCP images no longer display; current turn ended'});
+  await activity(18);await q.tick();
+  const next=await q.claim('desktop');
+  assert.ok(next,'completed reader with accepted progress must not wait forever for its address');
+  assert.equal(next.action,'start');assert.equal(next.chat_url,null);
+  assert.equal(next.book_task_id,first.job_id);assert.equal(next.book_index,0);
+  assert.match(next.prompt,new RegExp(ING1));
+  assert.equal(q.status(rollover.id).chat_url,null,'the missing new address is not fabricated from the old chat');
+});
+
 test('model callback proves delivery after a browser composer block without a resend',async t=>{
   const f=await fixture(t);const first=await f.start();
   const claimed=await f.q.claim('desktop');
