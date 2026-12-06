@@ -1168,10 +1168,9 @@ export class FileQueue {
         job.page_state.user_messages===0&&job.page_state.assistant_messages===0;
       const silent=unsent||(stale&&!finished)||
         (job.status==='expired'&&job.message==='Book rest'&&job.action==='start'&&!job.chat_url);
-      const url=job.result_chat_url||job.chat_url;
+      const url=job.result_chat_url||(job.delivery_action==='start'?null:job.chat_url);
       if(this.#bookPaused(task.id,now))continue;
       if(silent||finished) {
-        if(!url&&!silent)continue;
         const chat=this.#state.chats.find(c=>c.chat_url===url&&c.device_id===task.device_id);
         const count=continuationCount(chat?.continuation_count);
         const replacement=silent||!url||count===null;
