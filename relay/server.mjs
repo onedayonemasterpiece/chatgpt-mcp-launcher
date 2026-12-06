@@ -173,7 +173,7 @@ export function bookActivityReaderFromEnv() {
 }
 export function bookNoticeText(task) {
   const message=task.kind==='book_failure'?'Книга завершилась ошибкой; остальные книги продолжаются':task.kind==='no_progress'?
-    'Два новых окна подряд без новых операций RKB; задача остаётся активной':
+    'Нет новых принятых TEXT/SEM страниц; задача остаётся активной':
     task.state==='done'?'Список книг дочитан':'Список завершён с ошибками';
   const position=(task.current_book_index+1)+'/'+task.total_books;
   const bookAndId=task.title?'book=«'+task.title+'» '+position+'; ingestion_id='+task.ingestion_id:
@@ -182,6 +182,8 @@ export function bookNoticeText(task) {
     '; '+bookAndId+
     '; last_operation_at='+(task.last_operation_at||'null')+
     '; accepted_pages='+(task.accepted_pages??'unknown')+
+    '; completed_pages='+(task.completed_pages??'unknown')+
+    '; last_completed_page_at='+(task.last_completed_page_at||'null')+
     '; new_chats_without_progress='+task.no_progress_new_chats+
     '; '+(task.terminal_summary||'');
 }
@@ -256,7 +258,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       if (url.pathname === '/health' && req.method === 'GET') {
-        return send(res,200,{ok:true,queued:queue.counts().queued || 0});
+        return send(res,200,{ok:true,queued:queue.counts().queued || 0,book_power:queue.bookPower()});
       }
       if (url.pathname === '/mcp') {
         if (!targetOrigin(req)) return send(res,403,{error:'Browser Origin denied on MCP endpoint'});
