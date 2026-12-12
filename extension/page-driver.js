@@ -144,6 +144,114 @@
     }
     return null;
   }
+  function reasoningToggle(input) {
+    // The label is a real span in the composer footer. Search only ancestors
+    // of this exact editor so similarly named controls elsewhere are ignored.
+    const scopes=[];
+    const form=input?.closest('form');
+    if(form) scopes.push(form);
+    let parent=input?.parentElement;
+    for(let depth=0;parent && depth<8;depth++,parent=parent.parentElement) scopes.push(parent);
+    for(const scope of scopes) {
+      if(typeof scope.querySelectorAll!=='function') continue;
+      const labels=[...scope.querySelectorAll('span')].filter(el=>
+        visible(el) && normal(el.innerText || el.textContent)==='размышление');
+      if(!labels.length) continue;
+      if(labels.length!==1) return {blocked:'More than one visible «Размышление» label in the composer'};
+      const label=labels[0];
+      const control=label.closest('button,[role="button"],[role="switch"]');
+      if(!control || !scope.contains(control))
+        return {blocked:'The «Размышление» label has no control inside the composer'};
+      return {control,label};
+    }
+    return {missing:true};
+  }
+  function blueColor(value) {
+    const match=String(value||'').match(/rgba?\(([^)]+)\)/i);
+    if(!match) return false;
+    const channels=match[1].split(/[,\s/]+/).filter(Boolean).slice(0,3).map(Number);
+    if(channels.length!==3 || channels.some(value=>!Number.isFinite(value))) return false;
+    const [r,g,b]=channels.map(value=>value/255);
+    const max=Math.max(r,g,b), min=Math.min(r,g,b), delta=max-min;
+    let hue=0;
+    if(delta) {
+      if(max===r) hue=60*(((g-b)/delta)%6);
+      else if(max===g) hue=60*((b-r)/delta+2);
+      else hue=60*((r-g)/delta+4);
+    }
+    if(hue<0) hue+=360;
+    const saturation=max===0?0:delta/max;
+    return hue>=190 && hue<=255 && saturation>=0.25 && max>0.15;
+  }
+  function reasoningEnabledState(control,label) {
+    const parse=value=>{
+      const text=normal(value);
+      if(['true','1','on','active','checked','selected','enabled'].includes(text)) return true;
+      if(['false','0','off','inactive','unchecked','unselected','disabled'].includes(text)) return false;
+      return null;
+    };
+    // Prefer explicit accessibility/state attributes over visual inference.
+    for(const name of ['aria-pressed','aria-checked','aria-selected','data-state','data-active']) {
+      const state=parse(control.getAttribute?.(name));
+      if(state!==null) return state;
+    }
+    const classes=[control.className,label.className].map(value=>
+      typeof value==='string'?value:String(value||'')).join(' ').toLowerCase();
+    if(/(?:^|\s)(?:text|bg|border|ring)-(?:blue|sky|cyan|indigo)-\d{2,3}(?:\/\d+)?(?:\s|$)/.test(classes) ||
+       /(?:^|\s)(?:text|bg)-token-(?:text-accent|accent)(?:\s|$)/.test(classes)) return true;
+    const colors=[];
+    for(const el of [label,control]) {
+      try {
+        const style=window.getComputedStyle(el);
+        for(const value of [style.color,style.backgroundColor,style.borderColor]) {
+          const color=String(value||'').trim();
+          if(color && color!=='transparent' && !/^rgba?\(0[,\s]+0[,\s]+0[,\s]+0\)$/i.test(color))
+            colors.push(color);
+        }
+      } catch {}
+    }
+    if(colors.some(blueColor)) return true;
+    return colors.length ? false : null;
+  }
+  async function enableReasoning(input) {
+    const found=reasoningToggle(input);
+    if(found.missing) return {ok:true,missing:true};
+    if(found.blocked) return {ok:false,message:found.blocked};
+    const {control,label}=found;
+    let enabled=reasoningEnabledState(control,label);
+    if(enabled===true) return {ok:true,alreadyEnabled:true};
+    if(enabled===null) return {ok:false,message:'Cannot determine whether «Размышление» is enabled'};
+    if(control.disabled || normal(control.getAttribute?.('aria-disabled'))==='true')
+      return {ok:false,message:'The «Размышление» control is disabled'};
+    try {
+      control.focus();
+      const key={key:' ',code:'Space',keyCode:32,which:32,bubbles:true,cancelable:true};
+      control.dispatchEvent(new KeyboardEvent('keydown',key));
+      control.dispatchEvent(new KeyboardEvent('keyup',key));
+      // A focused button normally activates on Space. Verify the resulting
+      // state before considering a click fallback; never toggle an active mode.
+      for(let i=0;i<10;i++) {
+        await sleep(100);
+        enabled=reasoningEnabledState(control,label);
+        if(enabled===true) return {ok:true,activatedBy:'Space'};
+        if(enabled===null) return {ok:false,message:'The «Размышление» state became unreadable after Space'};
+      }
+      // Synthetic key events do not invoke the browser's native keyboard
+      // default action in every embedded page. One click is a bounded fallback.
+      if(enabled===false && typeof control.click==='function') {
+        control.click();
+        for(let i=0;i<10;i++) {
+          await sleep(100);
+          enabled=reasoningEnabledState(control,label);
+          if(enabled===true) return {ok:true,activatedBy:'click fallback'};
+          if(enabled===null) return {ok:false,message:'The «Размышление» state became unreadable after activation'};
+        }
+      }
+      return {ok:false,message:'Could not verify that «Размышление» became enabled'};
+    } catch(err) {
+      return {ok:false,message:'Could not activate «Размышление»: '+String(err?.message||err).slice(0,100)};
+    }
+  }
   async function waitForComposer() {
     // Slow ChatGPT hydration can take up to a minute. Wait 90 seconds.
     for (let i=0;i<180;i++) {
@@ -365,6 +473,13 @@
         mentionNote=' App mention skipped (it landed in the wrong place).';
       }
     }
+    const reasoningResult=await enableReasoning(ready);
+    if(!reasoningResult.ok) {
+      return {status:'blocked',message:reasoningResult.message+'; task was not sent'};
+    }
+    const reasoningNote=reasoningResult.missing ? '' :
+      reasoningResult.alreadyEnabled ? ' Reasoning mode was already enabled.' :
+      ' Reasoning mode enabled and verified.';
     const submit=await waitForSend(ready,job.prompt);
     if(submit.blocked) return {status:'blocked',message:submit.blocked+'; draft left for manual review'};
     if(expired())return expiryResult();
@@ -411,15 +526,15 @@
       stable=url && url===seen ? stable+1 : 0;
       seen=url;
       if(job.action==='start' && url && stable>=5) {
-        return {status:'sent',chat_url:url,message:`New chat created via ${method}.`+effortNote+mentionNote};
+        return {status:'sent',chat_url:url,message:`New chat created via ${method}.`+effortNote+mentionNote+reasoningNote};
       }
       if(job.action==='continue' && isConversationUrl(window.location.href)) {
         const now=composer();
-        if (now && !draftText(now).trim()) return {status:'sent',chat_url:chatUrl(),message:`Composer cleared after ${method}.`+effortNote+mentionNote};
+        if (now && !draftText(now).trim()) return {status:'sent',chat_url:chatUrl(),message:`Composer cleared after ${method}.`+effortNote+mentionNote+reasoningNote};
       }
     }
     return {status:'needs_review',chat_url:chatUrl(),
-      message:`Submitted via ${method}, but delivery was not verified (previous URL: ${before}). Do not retry automatically.`+effortNote+mentionNote};
+      message:`Submitted via ${method}, but delivery was not verified (previous URL: ${before}). Do not retry automatically.`+effortNote+mentionNote+reasoningNote};
   }
   // Verify ONE previously attempted send without typing, navigating, or
   // reading any reply text back to the relay. The per-job callback marker is

@@ -7,26 +7,46 @@ const src=await readFile(new URL('../extension/page-driver.js',import.meta.url),
 function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=true,
                   noForm=false,delayedButtonPolls=0,draft='',href='https://chatgpt.com/',
                   transientUrls=[],answeringPolls=0,enterDelivers=false,reformat=t=>t,pasteAtStart=false,
-                  commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false}={}) {
+                  commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false,
+                  reasoning=undefined,reasoningSemantic=true,reasoningVisual=true,
+                  reasoningSpaceActivates=true,reasoningClickActivates=true}={}) {
  // Each read of a transient address counts as time passing; the final one stays.
  let clock=0;
  let current=href; const queue=[];
  const location={get href(){if(queue.length&&queue[0].reads--<=0)queue.shift();
      return queue.length?queue[0].url:current;},
    set href(v){current=v;queue.push(...transientUrls.map(url=>({url,reads:8})));}};
- const state={elapsedMs:0,clicks:0,unrelatedClicks:0,insertions:0,nativeSubmits:0,buttonChecks:0,answerChecks:0,enters:0,pastes:0,spaces:0};
+ const state={elapsedMs:0,clicks:0,unrelatedClicks:0,insertions:0,nativeSubmits:0,buttonChecks:0,answerChecks:0,enters:0,pastes:0,spaces:0,
+   reasoningFocuses:0,reasoningKeydowns:0,reasoningKeyups:0,reasoningClicks:0};
  const visible=()=>({width:160,height:34});
  const delivered=()=>{editor.innerText='';location.href='https://chatgpt.com/c/abcd1234';};
+ let reasoningOn=reasoning==='on';
+ const reasoningLabel={innerText:'Размышление',textContent:'Размышление',className:'',isConnected:true,
+   getBoundingClientRect:visible,closest:selector=>selector.includes('button')||selector.includes('role')?reasoningButton:null};
+ const reasoningButton={disabled:false,isConnected:true,className:'',getBoundingClientRect:visible,
+   getAttribute:name=>name==='aria-pressed'&&reasoningSemantic&&reasoning!==undefined&&reasoning!=='unknown'?
+     String(reasoningOn):null,
+   focus:()=>{state.reasoningFocuses++;document.activeElement=reasoningButton;},
+   dispatchEvent:event=>{
+     if(event.type==='keydown'&&event.key===' ' )state.reasoningKeydowns++;
+     if(event.type==='keyup'&&event.key===' ' ) {
+       state.reasoningKeyups++;
+       if(reasoningSpaceActivates)reasoningOn=!reasoningOn;
+     }
+     return true;
+   },
+   click:()=>{state.reasoningClicks++;if(reasoningClickActivates)reasoningOn=!reasoningOn;}};
  const button={disabled:false,isConnected:true,getBoundingClientRect:visible,
    click:()=>{state.clicks++;delivered();}};
  const other={disabled:false,isConnected:true,getBoundingClientRect:visible,
    click:()=>state.unrelatedClicks++};
  const form={isConnected:true,
-   contains:b=>b===editor||b===button||(ambiguous&&b===other),
+   contains:b=>b===editor||b===button||b===reasoningButton||b===reasoningLabel||(ambiguous&&b===other),
    querySelectorAll:q=>q==='[contenteditable="true"],textarea'?[editor]:
+     q==='span'&&reasoning!==undefined?[reasoningLabel]:
      q==='button[type="submit"]'&&!noButton?[button]:[],
    requestSubmit:()=>{state.nativeSubmits++;if(nativeSubmits)delivered();}};
- const editor={id:'prompt-textarea',innerText:draft,textContent:'',isConnected:true,
+ const editor={id:'prompt-textarea',innerText:draft,textContent:'',isConnected:true,parentElement:form,
    getBoundingClientRect:visible,getAttribute:()=>null,
    matches:selector=>selector==='[data-testid="composer-text-input"]',
    closest:selector=>selector==='form'&&!noForm?form:null,
@@ -71,7 +91,13 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
      }
      return commandResult;}
  };
- const sandbox={window:{location,getComputedStyle:()=>({visibility:'visible',display:'block'}),
+ const sandbox={window:{location,getComputedStyle:el=>{
+       if(el===reasoningLabel||el===reasoningButton) {
+         const color=reasoningVisual?(reasoningOn?'rgb(59, 130, 246)':'rgb(160, 160, 160)'):'';
+         return {visibility:'visible',display:'block',color,backgroundColor:'rgba(0, 0, 0, 0)',borderColor:'rgba(0, 0, 0, 0)'};
+       }
+       return {visibility:'visible',display:'block',color:'',backgroundColor:'rgba(0, 0, 0, 0)',borderColor:'rgba(0, 0, 0, 0)'};
+     },
      getSelection:()=>({removeAllRanges(){},addRange(){}})},
    DataTransfer:class DataTransfer {constructor(){this.d={};}setData(t,v){this.d[t]=v;}getData(t){return this.d[t];}},
    ClipboardEvent:class ClipboardEvent {constructor(type,init){Object.assign(this,init,{type});}},
@@ -83,6 +109,59 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
  runInNewContext(src,sandbox,{timeout:1500,filename:'page-driver.js'});
  return {run:sandbox.chatGPTLauncherRun,state,editor};
 }
+
+
+test('reasoning mode is turned on with focused Space before Send',async()=>{
+ const f=fixture({reasoning:'off'});
+ const result=await f.run({action:'start',prompt:'reasoning required',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningFocuses,1);
+ assert.equal(f.state.reasoningKeydowns,1);
+ assert.equal(f.state.reasoningKeyups,1);
+ assert.equal(f.state.reasoningClicks,0,'Space activated the control without a second toggle');
+ assert.equal(f.state.clicks,1);
+ assert.match(result.message,/Reasoning mode enabled and verified/);
+});
+
+test('an already enabled reasoning mode is left untouched',async()=>{
+ const f=fixture({reasoning:'on'});
+ const result=await f.run({action:'start',prompt:'already enabled',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningFocuses,0);
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningKeyups+f.state.reasoningClicks,0);
+ assert.equal(f.state.clicks,1);
+ assert.match(result.message,/Reasoning mode was already enabled/);
+});
+
+test('a blue reasoning control is recognized as enabled even without aria state',async()=>{
+ const f=fixture({reasoning:'on',reasoningSemantic:false,reasoningVisual:true});
+ const result=await f.run({action:'start',prompt:'blue means enabled',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
+ assert.equal(f.state.clicks,1);
+});
+
+test('one click fallback is used only when Space does not activate the focused control',async()=>{
+ const f=fixture({reasoning:'off',reasoningSpaceActivates:false});
+ const result=await f.run({action:'start',prompt:'fallback activation',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningFocuses,1);
+ assert.equal(f.state.reasoningKeydowns,1);
+ assert.equal(f.state.reasoningKeyups,1);
+ assert.equal(f.state.reasoningClicks,1);
+ assert.equal(f.state.clicks,1,'the prompt is submitted once after the toggle is verified');
+});
+
+test('unknown reasoning toggle state blocks sending instead of guessing',async()=>{
+ const f=fixture({reasoning:'unknown',reasoningSemantic:false,reasoningVisual:false});
+ const result=await f.run({action:'start',prompt:'do not send blindly',effort:'auto'});
+ assert.equal(result.status,'blocked',JSON.stringify(result));
+ assert.match(result.message,/Cannot determine whether/);
+ assert.equal(f.state.clicks,0);
+ assert.equal(f.state.nativeSubmits,0);
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
+ assert.equal(f.editor.innerText,'do not send blindly','the unsent draft is preserved for review');
+});
 
 test('ping submits using a unique composer Send button exactly once',async()=>{
  const f=fixture();

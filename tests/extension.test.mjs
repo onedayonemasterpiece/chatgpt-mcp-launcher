@@ -18,6 +18,10 @@ try {
   const first=await page.evaluate(()=>window.chatGPTLauncherRun({action:'start',prompt:'First launch',effort:'medium'}));
   assert.equal(first.status, 'sent',JSON.stringify(first));
   assert.equal(await page.evaluate(()=>window.sentCount), 1);
+  assert.equal(await page.locator('#reasoning').getAttribute('aria-pressed'),'true','reasoning is enabled before first send');
+  assert.equal(await page.evaluate(()=>window.reasoningClicks),1,'the disabled reasoning toggle is activated exactly once');
+  assert.equal(await page.locator('#reasoning').evaluate(el=>getComputedStyle(el).color),'rgb(59, 130, 246)','enabled state is visibly blue');
+  assert.match(first.message,/Reasoning mode enabled and verified/);
   assert.match(await page.locator('#model').innerText(), /Средний/);
   assert.equal((await page.locator('#thread').innerText()).trim(),'First launch');
   assert.equal((await page.locator('#other-input').innerText()).trim(),"user's unrelated draft",'never type into similarly labelled secondary editor');
@@ -30,6 +34,8 @@ try {
   const third=await page.evaluate(()=>window.chatGPTLauncherRun({action:'continue',prompt:'Follow-up',effort:'high'}));
   assert.equal(third.status, 'sent',JSON.stringify(third));
   assert.equal(await page.evaluate(()=>window.sentCount), 2);
+  assert.equal(await page.evaluate(()=>window.reasoningClicks),1,'an already enabled reasoning toggle is not clicked again');
+  assert.match(third.message,/Reasoning mode was already enabled/);
   assert.match(await page.locator('#model').innerText(), /Высокий/);
   assert.equal((await page.locator('#other-input').innerText()).trim(),"user's unrelated draft");
   // Exercise the REAL browser's HTMLFormElement.requestSubmit() pathway,
