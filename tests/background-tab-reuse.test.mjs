@@ -278,12 +278,13 @@ test('a URL outside ChatGPT is rejected before browser tab access',async()=>{
   assert.deepEqual(f.calls.updated,[]);
 });
 
-test('start continues to create a new chat',async()=>{
+test('start opens a background new chat without taking focus from the user',async()=>{
   const f=fixture([{id:21,url:CHAT}]);
   await f.execute({action:'start',prompt:'New conversation',effort:'auto'});
-  assert.equal(f.calls.created[0].url,'https://chatgpt.com/');
+  assert.deepEqual(f.calls.created.map(tab=>({url:tab.url,active:tab.active})),
+    [{url:'https://chatgpt.com/',active:false}]);
   assert.deepEqual(f.calls.updated,[]);
-  assert.deepEqual(f.calls.windows,[{id:3,focused:true}]);
+  assert.deepEqual(f.calls.windows,[]);
 });
 
 test('slow ChatGPT tab still loads after a simulated 70-second navigation',async()=>{
@@ -304,73 +305,29 @@ test('a tab that never reaches chatgpt.com fails after 90 seconds',async()=>{
 });
 
 const HOME='https://chatgpt.com/';
-test('start reuses an already open empty New chat tab after a read-only composer probe',async()=>{
+test('start always opens its own background tab instead of reusing an existing home',async()=>{
   const f=fixture([{id:30,url:CHAT},{id:31,url:HOME}]);
   const result=await f.execute({action:'start',prompt:'New conversation',effort:'auto'});
   assert.equal(result.status,'sent');
-  assert.deepEqual(f.calls.created,[]);
-  assert.deepEqual(f.calls.updated,[{id:31,active:true}]);
-  assert.deepEqual(f.calls.injections,[31,31,31,31],'one read-only probe, then one send');
+  assert.deepEqual(f.calls.created.map(tab=>({url:tab.url,active:tab.active})),[{url:HOME,active:false}]);
+  assert.deepEqual(f.calls.updated,[],"the user's existing tabs are not focused or edited");
+  assert.deepEqual(f.calls.windows,[],"the user's current window is not focused");
+  assert.deepEqual(f.calls.injections,[100,100],'only the newly created task tab is touched');
 });
 
-test('start tries one fresh tab when a reused New chat develops a draft after probing',async()=>{
-  const f=fixture([{id:32,url:HOME}],{random:0.5,driverResults:[
-    {status:'blocked',reason:'draft',message:'An unsent draft already exists; not overwriting it'},
-    {status:'sent',chat_url:CHAT,message:'New chat created via Send button.'}]});
-  const result=await f.execute({action:'start',prompt:'New conversation',effort:'auto'});
-  assert.equal(result.status,'sent');
-  assert.equal(f.calls.created.length,1);
-  assert.equal(f.calls.created[0].url,HOME);
-  assert.deepEqual(f.calls.injections,[32,32,32,32,100,100]);
-  assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[2500,2500]);
-});
-
-test('start skips home tabs with drafts and reuses an empty home tab',async()=>{
-  const f=fixture([{id:33,url:HOME},{id:32,url:HOME}],{
-    probeByTab:{
-      32:{draft:true,answering:false},
-      33:{draft:false,answering:false},
-    },
-  });
-  const result=await f.execute({action:'start',prompt:'New conversation',effort:'auto'});
-  assert.equal(result.status,'sent');
-  assert.deepEqual(f.calls.created,[]);
-  assert.deepEqual(f.calls.updated,[{id:33,active:true}]);
-  assert.deepEqual(f.calls.injections,[32,32,33,33,33,33]);
-});
-
-test('start does not create another tab when multiple home tabs already hold drafts',async()=>{
+test('multiple occupied or unreadable home tabs never block a new task tab',async()=>{
   const f=fixture([{id:32,url:HOME},{id:33,url:HOME}],{
     probeByTab:{
       32:{draft:true,answering:false},
       33:{draft:true,answering:false},
     },
   });
-  const result=await f.execute({action:'start',prompt:'Do not overwrite drafts'});
-  assert.equal(result.status,'blocked');
-  assert.match(result.message,/no additional tab opened/i);
-  assert.deepEqual(f.calls.created,[]);
+  const result=await f.execute({action:'start',prompt:'Another queued task',effort:'auto'});
+  assert.equal(result.status,'sent');
+  assert.deepEqual(f.calls.created.map(tab=>({url:tab.url,active:tab.active})),[{url:HOME,active:false}]);
   assert.deepEqual(f.calls.updated,[]);
-  assert.deepEqual(f.calls.injections,[33,33,32,32]);
-});
-
-test('after one fresh tab also contains a draft, the next start blocks without creating a third tab',async()=>{
-  const f=fixture([{id:32,url:HOME}],{
-    probeByTab:{
-      32:{draft:true,answering:false},
-      100:{draft:true,answering:false},
-    },
-    driverResults:[
-      {status:'blocked',reason:'draft',message:'An unsent draft already exists; not overwriting it'},
-    ],
-  });
-  const first=await f.execute({action:'start',prompt:'First task'});
-  assert.equal(first.status,'blocked');
-  assert.equal(f.calls.created.length,1,'one bounded fresh-tab attempt');
-  const second=await f.execute({action:'start',prompt:'Second task'});
-  assert.equal(second.status,'blocked');
-  assert.match(second.message,/no additional tab opened/i);
-  assert.equal(f.calls.created.length,1,'do not accumulate another empty window per queued task');
+  assert.deepEqual(f.calls.injections,[100,100],
+    'existing home tabs are neither probed nor reused');
 });
 
 test('Frame 0 removed after Send is recovered only from a matching read-only job marker',async()=>{
@@ -593,6 +550,41 @@ test('one poll drains queued deliveries serially without waiting for another ala
   assert.equal(result.job_id,'drain-3');
   assert.equal(f.state.pendingReport,null);
   assert.equal((await f.sandbox.poll()).idle,true);
+});
+
+test('serial drain continues after a safely blocked start without stopping later tasks',async()=>{
+  const queued=[
+    {id:'blocked-start',action:'start',prompt:'first task'},
+    {id:'next-start',action:'start',prompt:'second task'},
+  ];
+  const executions=[],reports=[];
+  let claims=0;
+  const f=fixture([],{
+    state:{config:{url:'https://relay.example',token:'test-token-12345678901234567890123456789012',
+      deviceId:'desktop',enabled:true}},
+    fetch:async(url,options)=>({ok:true,json:async()=>{
+      if(url.endsWith('/device/poll')){claims++;return {job:queued.shift()||null};}
+      const body=JSON.parse(options.body);
+      if(body.job_id)reports.push({id:body.job_id,status:body.status});
+      return {ok:true};
+    }})});
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.execute=async job=>{
+    executions.push(job.id);
+    return job.id==='blocked-start'
+      ? {status:'blocked',message:'Composer unavailable; no prompt submitted'}
+      : {status:'sent',chat_url:CHAT,message:'Task prompt sent'};
+  };
+  const result=await f.sandbox.poll();
+  assert.deepEqual(executions,['blocked-start','next-start']);
+  assert.deepEqual(reports,[
+    {id:'blocked-start',status:'blocked'},
+    {id:'next-start',status:'sent'},
+  ]);
+  assert.equal(claims,3,'the poll drains both jobs then observes the idle queue');
+  assert.equal(result.job_id,'next-start');
+  assert.equal(result.status,'sent');
+  assert.equal(f.state.pendingReport,null);
 });
 
 test('queue drain stops at an unacknowledged report and retains reconciliation',async()=>{

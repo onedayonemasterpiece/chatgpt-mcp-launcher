@@ -436,6 +436,15 @@ test('our own earlier unsent prompt is replaced, then sent once',async()=>{
  assert.equal(f.state.clicks,1);
 });
 
+test('start clears any draft in its dedicated tab before inserting the task prompt',async()=>{
+ const f=fixture({draft:'extra text typed into the fresh launcher tab'});
+ const result=await f.run({action:'start',prompt:'the actual task prompt',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.deletes,1,'the task tab draft is cleared before insertion');
+ assert.equal(f.state.insertions,1,'only the requested task prompt is inserted');
+ assert.equal(f.state.clicks,1,'the task is submitted once');
+});
+
 test('someone else\'s draft is still never touched',async()=>{
  const f=fixture({href:'https://chatgpt.com/c/abcd1234',draft:'my own notes'});
  const result=await f.run({action:'continue',prompt:'Next task: review the dataset',own_text:'Next task: review the dataset',effort:'auto'});

@@ -470,14 +470,18 @@
     const input=await waitForComposer();
     if (!input) return {status:'blocked',message:'ChatGPT composer unavailable after 90 seconds (login/challenge/loading/ambiguous field)'};
     if (draftText(input).trim()) {
-      // Our own earlier, unsent attempt with the same prompt may be lying here:
-      // replace it. Anybody else's draft is never touched.
-      const own=typeof job.own_text==='string' ? core(job.own_text).slice(0,30) : '';
-      // "includes": an earlier attempt may have the app mention in front of the prompt.
-      if (own.length<8 || !core(draftText(input)).includes(own)) {
-        return {status:'blocked',reason:'draft',message:'An unsent draft already exists; not overwriting it'};
+      if(job.action==='start') {
+        // This composer belongs to the fresh tab opened for this task. Clear it
+        // unconditionally; the user's original tab remains untouched.
+        if (!clearComposer(input)) return {status:'blocked',reason:'draft',message:'Could not clear the new task composer draft'};
+      } else {
+        // In a continued conversation, replace only our own earlier attempt.
+        const own=typeof job.own_text==='string' ? core(job.own_text).slice(0,30) : '';
+        if (own.length<8 || !core(draftText(input)).includes(own)) {
+          return {status:'blocked',reason:'draft',message:'An unsent draft already exists; not overwriting it'};
+        }
+        if (!clearComposer(input)) return {status:'blocked',message:'Could not clear our own earlier unsent prompt'};
       }
-      if (!clearComposer(input)) return {status:'blocked',message:'Could not clear our own earlier unsent prompt'};
     }
     // Never reload or interrupt: if ChatGPT is still answering here, wait for it.
     // A page stuck on "connection lost, waiting for the full answer" never ends:
@@ -489,7 +493,12 @@
     const effortResult=await setEffort(job.effort || 'auto');
     const effortNote=effortResult.ok ? '' : ` Effort left unchanged: ${effortResult.message}.`;
     const ready=await waitForComposer();
-    if (!ready || draftText(ready).trim()) return {status:'blocked',message:'Composer changed or contains a draft'};
+    if (!ready) return {status:'blocked',message:'Composer changed or disappeared before prompt insertion'};
+    if (draftText(ready).trim()) {
+      if (job.action!=='start' || !clearComposer(ready)) {
+        return {status:'blocked',reason:'draft',message:'Composer changed or contains a draft'};
+      }
+    }
     const insertion=await insertPrompt(ready,job.prompt);
     if (!insertion.ok) return {status:'blocked',message:insertion.message};
     let mentionNote='';
