@@ -134,10 +134,55 @@ function Install-UpdateProtocol {
   if((Get-Item $cmdKey).GetValue('') -cne $launch) { Set-Item -Path $cmdKey -Value $launch }
   if($Install) { Write-Host 'Silent update button handler installed (no visible PowerShell console).' }
 }
+function Invoke-WithTransientRetry {
+  param(
+    [Parameter(Mandatory=$true)][scriptblock]$Operation,
+    [Parameter(Mandatory=$true)][string]$Description,
+    [int]$Attempts = 3,
+    [int]$DelaySeconds = 2
+  )
+  for($attempt=1; $attempt -le $Attempts; $attempt++) {
+    try {
+      return (& $Operation)
+    } catch {
+      $exception = $_.Exception
+      $webException = $exception
+      while($webException -and !($webException -is [System.Net.WebException])) {
+        $webException = $webException.InnerException
+      }
+      $response = $null
+      if($webException) { try { $response = $webException.Response } catch {} }
+      $httpStatus = 0
+      if($response -and $response.StatusCode) { $httpStatus = [int]$response.StatusCode }
+      $transient = ($httpStatus -in @(408,429) -or ($httpStatus -ge 500 -and $httpStatus -le 599))
+      if(!$response -and $webException) {
+        $transient = $webException.Status -in @(
+          [System.Net.WebExceptionStatus]::Timeout,
+          [System.Net.WebExceptionStatus]::ConnectFailure,
+          [System.Net.WebExceptionStatus]::NameResolutionFailure,
+          [System.Net.WebExceptionStatus]::ProxyNameResolutionFailure,
+          [System.Net.WebExceptionStatus]::ConnectionClosed,
+          [System.Net.WebExceptionStatus]::ReceiveFailure,
+          [System.Net.WebExceptionStatus]::SendFailure,
+          [System.Net.WebExceptionStatus]::KeepAliveFailure,
+          [System.Net.WebExceptionStatus]::PipelineFailure,
+          [System.Net.WebExceptionStatus]::RequestCanceled
+        )
+      }
+      if(!$transient -or $attempt -ge $Attempts) { throw }
+      $delay = [int][Math]::Min(8,($DelaySeconds * [Math]::Pow(2,($attempt-1))))
+      Write-Host ("Temporary network failure while "+$Description+" (attempt "+$attempt+" of "+$Attempts+"); retrying in "+$delay+" seconds.")
+      if($delay -gt 0) { Start-Sleep -Seconds $delay }
+    }
+  }
+  throw 'transient_retry_exhausted'
+}
 function Latest-Revision {
   $api = 'https://api.github.com/repos/'+$repo+'/commits/main'
   $headers = @{'User-Agent'='ChatGPT-MCP-Launcher-Updater/1.0';'Accept'='application/vnd.github+json'}
-  $response = Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 20 -ErrorAction Stop
+  $response = Invoke-WithTransientRetry -Description 'checking GitHub revision' -Operation {
+    Invoke-RestMethod -Uri $api -Headers $headers -TimeoutSec 20 -ErrorAction Stop
+  }
   $sha = [string]$response.sha
   if($sha -notmatch '^[a-f0-9]{40}$') { throw 'github_commit_sha_invalid' }
   return $sha
@@ -174,7 +219,10 @@ try {
     $zipPath = Join-Path $workspace 'source.zip'
     $expanded = Join-Path $workspace 'expanded'
     $downloadUrl = 'https://codeload.github.com/'+$repo+'/zip/'+$targetRevision
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    Invoke-WithTransientRetry -Description 'downloading GitHub archive' -Operation {
+      if(Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+      Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    }
     if((Get-Item -LiteralPath $zipPath).Length -lt 1000) { throw 'github_archive_too_small' }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $expanded -Force
     $dirs = @(Get-ChildItem -LiteralPath $expanded -Directory)
@@ -242,9 +290,28 @@ try {
   Write-Host 'Keep only one Launcher extension enabled (disable the old copy if installed elsewhere).'
   Write-Host 'When Chrome reloads, active and installed revisions are reported to MCP.'
 } catch {
-  $code = if($_.Exception.Message -cmatch '^[a-z][a-z0-9_]{0,59}$') {
-    [string]$_.Exception.Message
-  } else { $_.Exception.GetType().Name+'_'+$_.Exception.HResult.ToString('X8') }
+  $exception = $_.Exception
+  $webException = $exception
+  while($webException -and !($webException -is [System.Net.WebException])) {
+    $webException = $webException.InnerException
+  }
+  if($webException) {
+    $httpStatus = 0
+    try {
+      if($webException.Response -and $webException.Response.StatusCode) {
+        $httpStatus = [int]$webException.Response.StatusCode
+      }
+    } catch {}
+    $code = if($httpStatus -gt 0) {
+      'webexception_http_'+$httpStatus
+    } else {
+      'webexception_'+$webException.Status.ToString().ToLowerInvariant()
+    }
+  } else {
+    $code = if($exception.Message -cmatch '^[a-z][a-z0-9_]{0,59}$') {
+      [string]$exception.Message
+    } else { $exception.GetType().Name+'_'+$exception.HResult.ToString('X8') }
+  }
   $code = ($code -replace '[^A-Za-z0-9_-]','_').ToLowerInvariant()
   if($code.Length -gt 60 -or $code.Length -lt 1) {$code='updater_failed'}
   try { Report-Status 'error' $code } catch {}
