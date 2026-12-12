@@ -172,14 +172,38 @@ function isNewChatTab(url) {
   catch {return false;}
 }
 async function openChatTab(job,{fresh=false}={}) {
-  // Reuse the tab that is already open: the same conversation, or for a new
-  // chat an empty "New chat" page. Never navigate an unrelated ChatGPT tab;
-  // the page driver refuses to overwrite an unsent draft.
+  // Reuse only a matching conversation, or a New chat tab whose composer is
+  // positively confirmed empty. Never navigate an unrelated ChatGPT tab.
   if(!fresh) {
     const candidates=await chrome.tabs.query({url:'https://chatgpt.com/*'});
-    const match=job.action==='start' ?
-      candidates.filter(t=>Number.isInteger(t.id) && isNewChatTab(t.url) && t.status==='complete').at(-1) :
-      candidates.find(t=>Number.isInteger(t.id) && sameConversationUrl(t.url,job.chat_url));
+    let match=null;
+    if(job.action==='start') {
+      const homes=candidates.filter(t=>Number.isInteger(t.id) && isNewChatTab(t.url) && t.status==='complete');
+      let answering=0,unreadable=0;
+      for(const candidate of homes.slice().reverse()) {
+        try {
+          const probe=(await runDriver(driverScript(),candidate,{action:'probe'}))?.result;
+          if(!probe || typeof probe.draft!=='boolean' || typeof probe.answering!=='boolean') {
+            unreadable++;continue;
+          }
+          if(!probe.draft && !probe.answering) {match=candidate;break;}
+          if(probe.answering) answering++;
+        } catch {unreadable++;}
+      }
+      // A single existing draft gets one fresh-tab attempt for compatibility.
+      // Once multiple home tabs are occupied/unreadable, stop rather than
+      // creating another empty-looking window for every queued task.
+      if(!match && homes.length>1) return {
+        blocked:true,
+        message:'No safe New chat tab: existing home tabs contain drafts, are answering, or could not be inspected; no additional tab opened',
+      };
+      if(!match && homes.length===1 && (answering>0 || unreadable>0)) return {
+        blocked:true,
+        message:'The existing New chat tab is answering or could not be inspected; no additional tab opened',
+      };
+    } else {
+      match=candidates.find(t=>Number.isInteger(t.id) && sameConversationUrl(t.url,job.chat_url));
+    }
     if(match) {
       await chrome.tabs.update(match.id,{active:true});
       if(Number.isInteger(match.windowId)) await chrome.windows.update(match.windowId,{focused:true});
@@ -411,6 +435,7 @@ async function execute(job) {
       execution_evidence:found.execution_evidence==='page_completed'?'page_completed':'unknown'};
   }
   const tab=await openChatTab(job);
+  if(tab?.blocked) return {status:'blocked',message:tab.message};
   await awaitTab(tab.id);
   if(job.action==='open')return {status:'opened',chat_url:job.chat_url,
     message:'ChatGPT tab opened or reused; no prompt submitted or model response read'};
@@ -435,7 +460,7 @@ async function execute(job) {
     } catch {} // Recovery itself is advisory: NEVER send or assume not sent.
     throw err;
   }
-  if(job.action==='start' && result?.result?.reason==='draft') {
+  if(job.action==='start' && tab.reused && result?.result?.reason==='draft') {
     // A reused "New chat" tab holds someone's unsent draft; nothing was typed
     // there, so start once more in a fresh tab instead of blocking.
     const fresh=await openChatTab(job,{fresh:true});

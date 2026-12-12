@@ -145,13 +145,17 @@
     return null;
   }
   function reasoningToggle(input) {
-    // The label is a real span in the composer footer. Search only ancestors
-    // of this exact editor so similarly named controls elsewhere are ignored.
+    // The label is a real span in the composer footer. Search the complete
+    // ancestor chain of this exact editor: ChatGPT can nest the footer deeper
+    // than a fixed number of wrappers after a composer redesign.
     const scopes=[];
     const form=input?.closest('form');
     if(form) scopes.push(form);
     let parent=input?.parentElement;
-    for(let depth=0;parent && depth<8;depth++,parent=parent.parentElement) scopes.push(parent);
+    while(parent) {
+      if(!scopes.includes(parent)) scopes.push(parent);
+      parent=parent.parentElement;
+    }
     for(const scope of scopes) {
       if(typeof scope.querySelectorAll!=='function') continue;
       const labels=[...scope.querySelectorAll('span')].filter(el=>
@@ -368,6 +372,15 @@
     const own=typeof job?.own_text==='string' ? core(job.own_text).slice(0,30) : '';
     const body=(document.body?.innerText||'').slice(-20000);
     const path=new URL(window.location.href).pathname, title=(document.title||'').trim();
+    let reasoningMode='missing';
+    try {
+      const toggle=reasoningToggle(el);
+      if(toggle.blocked) reasoningMode='ambiguous';
+      else if(!toggle.missing) {
+        const enabled=reasoningEnabledState(toggle.control,toggle.label);
+        reasoningMode=enabled===true?'enabled':enabled===false?'disabled':'unknown';
+      }
+    } catch {reasoningMode='unreadable';}
     return {
       url_kind:isConversationUrl(window.location.href) ? 'conversation' : path==='/' ? 'home' :
         /^\/(?:auth|login|log-in)(?:\/|$)/.test(path) ? 'auth' : 'other',
@@ -377,6 +390,7 @@
         /^Application error\b/i.test(title) ? 'application_error' : 'other',
       composer:el ? 'present' : editors.length>1 ? 'ambiguous' : 'missing',
       composer_text:!text.trim() ? 'empty' : own.length>=8 && core(text).includes(own) ? 'our_prompt' : 'other_draft',
+      reasoning_mode:reasoningMode,
       answering:replyInProgress(),
       connection_lost:/Соединение прервано|Connection (?:lost|interrupted)|Network error|Ошибка сети/i.test(body),
       user_messages:document.querySelectorAll('[data-message-author-role="user"]').length,
@@ -477,7 +491,7 @@
     if(!reasoningResult.ok) {
       return {status:'blocked',message:reasoningResult.message+'; task was not sent'};
     }
-    const reasoningNote=reasoningResult.missing ? '' :
+    const reasoningNote=reasoningResult.missing ? ' Reasoning control was not found in this composer.' :
       reasoningResult.alreadyEnabled ? ' Reasoning mode was already enabled.' :
       ' Reasoning mode enabled and verified.';
     const submit=await waitForSend(ready,job.prompt);
