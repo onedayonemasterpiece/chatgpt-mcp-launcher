@@ -179,28 +179,14 @@ async function openChatTab(job,{fresh=false}={}) {
     let match=null;
     if(job.action==='start') {
       const homes=candidates.filter(t=>Number.isInteger(t.id) && isNewChatTab(t.url) && t.status==='complete');
-      let answering=0,unreadable=0;
       for(const candidate of homes.slice().reverse()) {
         try {
           const probe=(await runDriver(driverScript(),candidate,{action:'probe'}))?.result;
-          if(!probe || typeof probe.draft!=='boolean' || typeof probe.answering!=='boolean') {
-            unreadable++;continue;
-          }
+          if(!probe || typeof probe.draft!=='boolean' || typeof probe.answering!=='boolean') continue;
           if(!probe.draft && !probe.answering) {match=candidate;break;}
-          if(probe.answering) answering++;
-        } catch {unreadable++;}
+        } catch { /* Leave uninspectable home tabs untouched. */ }
       }
-      // A single existing draft gets one fresh-tab attempt for compatibility.
-      // Once multiple home tabs are occupied/unreadable, stop rather than
-      // creating another empty-looking window for every queued task.
-      if(!match && homes.length>1) return {
-        blocked:true,
-        message:'No safe New chat tab: existing home tabs contain drafts, are answering, or could not be inspected; no additional tab opened',
-      };
-      if(!match && homes.length===1 && (answering>0 || unreadable>0)) return {
-        blocked:true,
-        message:'The existing New chat tab is answering or could not be inspected; no additional tab opened',
-      };
+      // If no home is positively empty and idle, fall through to a fresh tab.
     } else {
       match=candidates.find(t=>Number.isInteger(t.id) && sameConversationUrl(t.url,job.chat_url));
     }
