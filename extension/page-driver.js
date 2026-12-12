@@ -145,27 +145,44 @@
     return null;
   }
   function reasoningToggle(input) {
-    // The label is a real span in the composer footer. Search the complete
-    // ancestor chain of this exact editor: ChatGPT can nest the footer deeper
-    // than a fixed number of wrappers after a composer redesign.
+    // Search from the narrowest ancestor of this exact composer outward.
+    // The form may also contain duplicated labels from menus/overlays.
     const scopes=[];
-    const form=input?.closest('form');
-    if(form) scopes.push(form);
     let parent=input?.parentElement;
     while(parent) {
       if(!scopes.includes(parent)) scopes.push(parent);
       parent=parent.parentElement;
     }
+    const form=input?.closest('form');
+    if(form && !scopes.includes(form)) scopes.push(form);
     for(const scope of scopes) {
       if(typeof scope.querySelectorAll!=='function') continue;
       const labels=[...scope.querySelectorAll('span')].filter(el=>
         visible(el) && normal(el.innerText || el.textContent)==='размышление');
       if(!labels.length) continue;
-      if(labels.length!==1) return {blocked:'More than one visible «Размышление» label in the composer'};
-      const label=labels[0];
-      const control=label.closest('button,[role="button"],[role="switch"]');
-      if(!control || !scope.contains(control))
-        return {blocked:'The «Размышление» label has no control inside the composer'};
+      // A single button can contain more than one matching span (for example
+      // visible text plus an accessibility wrapper). Deduplicate by the actual
+      // control, not by the number of spans.
+      const controls=new Map();
+      for(const label of labels) {
+        const control=label.closest('button,[role="button"],[role="switch"]');
+        if(!control || !scope.contains(control)) continue;
+        const previous=controls.get(control);
+        if(!previous) controls.set(control,label);
+        else {
+          const distance=element=>{
+            let depth=0;
+            for(let node=element;node && node!==control;node=node.parentElement) depth++;
+            return depth;
+          };
+          if(distance(label)<distance(previous)) controls.set(control,label);
+        }
+      }
+      if(!controls.size)
+        return {blocked:'The visible «Размышление» label has no button control inside the composer'};
+      if(controls.size>1)
+        return {blocked:'More than one distinct visible «Размышление» control in the composer ('+controls.size+')'};
+      const [control,label]=[...controls.entries()][0];
       return {control,label};
     }
     return {missing:true};
