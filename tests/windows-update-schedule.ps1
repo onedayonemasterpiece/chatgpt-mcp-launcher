@@ -12,6 +12,34 @@ Set-Content -LiteralPath (Join-Path $Root 'receipt.txt') -Value $Root -NoNewline
 '@ | Set-Content -LiteralPath $updater -Encoding ASCII
   $installer = Join-Path $PSScriptRoot '..\install.ps1'
   $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$null)
+  $retryDefinition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-WithTransientRetry'}, $true)
+  if(!$retryDefinition) { throw 'Transient retry helper is missing from updater' }
+  . ([scriptblock]::Create($retryDefinition.Extent.Text))
+  $retryState = [pscustomobject]@{attempts=0}
+  $retryResult = Invoke-WithTransientRetry -Description 'retry fixture' -Attempts 3 -DelaySeconds 0 -Operation {
+    $retryState.attempts++
+    if($retryState.attempts -lt 3) {
+      throw [System.Net.WebException]::new('temporary transport failure',[System.Net.WebExceptionStatus]::Timeout)
+    }
+    'ok'
+  }
+  if($retryResult -ne 'ok' -or $retryState.attempts -ne 3) {
+    throw 'Transient network errors must retry and then return the successful result'
+  }
+  $permanentState = [pscustomobject]@{attempts=0}
+  try {
+    Invoke-WithTransientRetry -Description 'permanent fixture' -Attempts 3 -DelaySeconds 0 -Operation {
+      $permanentState.attempts++
+      throw [System.IO.IOException]::new('permanent fixture failure')
+    }
+    throw 'Permanent failures must not be swallowed'
+  } catch {
+    if($_.Exception.Message -eq 'Permanent failures must not be swallowed') { throw }
+  }
+  if($permanentState.attempts -ne 1) {
+    throw 'Permanent failures must not be retried'
+  }
+  Write-Host 'PASS: transient network failures retry; permanent failures stop immediately'
   $definition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Schedule'}, $true)
   . ([scriptblock]::Create($definition.Extent.Text))
   Install-Schedule
