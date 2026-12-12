@@ -9,7 +9,8 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
                   transientUrls=[],answeringPolls=0,enterDelivers=false,reformat=t=>t,pasteAtStart=false,
                   commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false,
                   reasoning=undefined,reasoningSemantic=true,reasoningVisual=true,
-                  reasoningSpaceActivates=true,reasoningClickActivates=true,reasoningDepth=0}={}) {
+                  reasoningSpaceActivates=true,reasoningClickActivates=true,reasoningDepth=0,
+                  reasoningDuplicateLabels=1,reasoningDistinctControls=false}={}) {
  // Each read of a transient address counts as time passing; the final one stays.
  let clock=0;
  let current=href; const queue=[];
@@ -21,8 +22,6 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
  const visible=()=>({width:160,height:34});
  const delivered=()=>{editor.innerText='';location.href='https://chatgpt.com/c/abcd1234';};
  let reasoningOn=reasoning==='on';
- const reasoningLabel={innerText:'Размышление',textContent:'Размышление',className:'',isConnected:true,
-   getBoundingClientRect:visible,closest:selector=>selector.includes('button')||selector.includes('role')?reasoningButton:null};
  const reasoningButton={disabled:false,isConnected:true,className:'',getBoundingClientRect:visible,
    getAttribute:name=>name==='aria-pressed'&&reasoningSemantic&&reasoning!==undefined&&reasoning!=='unknown'?
      String(reasoningOn):null,
@@ -36,14 +35,23 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
      return true;
    },
    click:()=>{state.reasoningClicks++;if(reasoningClickActivates)reasoningOn=!reasoningOn;}};
+ const reasoningButton2={disabled:false,isConnected:true,className:'',getBoundingClientRect:visible,
+   getAttribute:()=> 'false',focus(){},dispatchEvent:()=>true,click(){}};
+ const reasoningLabels=Array.from({length:Math.max(1,reasoningDuplicateLabels)},(_,index)=>({
+   innerText:'Размышление',textContent:'Размышление',className:'',isConnected:true,
+   getBoundingClientRect:visible,
+   closest:selector=>selector.includes('button')||selector.includes('role')?
+     (reasoningDistinctControls&&index>0?reasoningButton2:reasoningButton):null,
+ }));
+ const reasoningLabel=reasoningLabels[0];
  const button={disabled:false,isConnected:true,getBoundingClientRect:visible,
    click:()=>{state.clicks++;delivered();}};
  const other={disabled:false,isConnected:true,getBoundingClientRect:visible,
    click:()=>state.unrelatedClicks++};
  const form={isConnected:true,
-   contains:b=>b===editor||b===button||b===reasoningButton||b===reasoningLabel||(ambiguous&&b===other),
+   contains:b=>b===editor||b===button||b===reasoningButton||b===reasoningButton2||reasoningLabels.includes(b)||(ambiguous&&b===other),
    querySelectorAll:q=>q==='[contenteditable="true"],textarea'?[editor]:
-     q==='span'&&reasoning!==undefined?[reasoningLabel]:
+     q==='span'&&reasoning!==undefined?reasoningLabels:
      q==='button[type="submit"]'&&!noButton?[button]:[],
    requestSubmit:()=>{state.nativeSubmits++;if(nativeSubmits)delivered();}};
  let editorParent=form;
@@ -96,7 +104,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
      return commandResult;}
  };
  const sandbox={window:{location,getComputedStyle:el=>{
-       if(el===reasoningLabel||el===reasoningButton) {
+       if(reasoningLabels.includes(el)||el===reasoningButton||el===reasoningButton2) {
          const color=reasoningVisual?(reasoningOn?'rgb(59, 130, 246)':'rgb(160, 160, 160)'):'';
          return {visibility:'visible',display:'block',color,backgroundColor:'rgba(0, 0, 0, 0)',borderColor:'rgba(0, 0, 0, 0)'};
        }
@@ -137,6 +145,27 @@ test('reasoning label is found beyond eight nested composer wrappers',async()=>{
  assert.equal(f.state.reasoningClicks,0);
  assert.equal(f.state.clicks,1);
  assert.match(result.message,/Reasoning mode enabled and verified/);
+});
+
+test('duplicate visible Размышление spans inside the same button resolve to one control',async()=>{
+ const f=fixture({reasoning:'off',reasoningDuplicateLabels:2});
+ const result=await f.run({action:'start',prompt:'duplicate label wrapper',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningFocuses,1);
+ assert.equal(f.state.reasoningKeydowns,1);
+ assert.equal(f.state.reasoningKeyups,1);
+ assert.equal(f.state.reasoningClicks,0,'one physical control receives one activation');
+ assert.equal(f.state.clicks,1);
+});
+
+test('two distinct visible Размышление controls remain safely ambiguous',async()=>{
+ const f=fixture({reasoning:'off',reasoningDuplicateLabels:2,reasoningDistinctControls:true});
+ const result=await f.run({action:'start',prompt:'do not guess between controls',effort:'auto'});
+ assert.equal(result.status,'blocked',JSON.stringify(result));
+ assert.match(result.message,/More than one distinct visible «Размышление» control/i);
+ assert.equal(f.state.clicks,0);
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
+ assert.equal(f.editor.innerText,'do not guess between controls');
 });
 
 test('an already enabled reasoning mode is left untouched',async()=>{
