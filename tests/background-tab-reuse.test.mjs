@@ -339,22 +339,28 @@ test('start skips home tabs with drafts and reuses an empty home tab',async()=>{
   assert.deepEqual(f.calls.injections,[32,32,33,33,33,33]);
 });
 
-test('start does not create another tab when multiple home tabs already hold drafts',async()=>{
-  const f=fixture([{id:32,url:HOME},{id:33,url:HOME}],{
+test('start opens a fresh tab when existing home tabs contain drafts, active replies or unreadable state',async()=>{
+  const f=fixture([
+    {id:32,url:HOME},{id:33,url:HOME},{id:34,url:HOME},
+  ],{
     probeByTab:{
       32:{draft:true,answering:false},
-      33:{draft:true,answering:false},
+      33:{draft:false,answering:true},
+      34:{draft:'unreadable',answering:false},
     },
   });
-  const result=await f.execute({action:'start',prompt:'Do not overwrite drafts'});
-  assert.equal(result.status,'blocked');
-  assert.match(result.message,/no additional tab opened/i);
-  assert.deepEqual(f.calls.created,[]);
-  assert.deepEqual(f.calls.updated,[]);
-  assert.deepEqual(f.calls.injections,[33,33,32,32]);
+  const result=await f.execute({action:'start',prompt:'Do not overwrite existing tabs'});
+  assert.equal(result.status,'sent');
+  assert.equal(f.calls.created.length,1);
+  assert.equal(f.calls.created[0].url,HOME);
+  assert.equal(f.calls.created[0].active,true);
+  assert.deepEqual(f.calls.updated,[],'existing tabs are not focused or reused');
+  assert.equal(f.calls.removed,undefined,'existing tabs are never closed');
+  assert.deepEqual(f.calls.injections,[34,34,33,33,32,32,100,100],
+    'only read-only probes touch old tabs; Send targets the new tab');
 });
 
-test('after one fresh tab also contains a draft, the next start blocks without creating a third tab',async()=>{
+test('each start opens its own fresh tab when every existing home tab has a draft',async()=>{
   const f=fixture([{id:32,url:HOME}],{
     probeByTab:{
       32:{draft:true,answering:false},
@@ -365,12 +371,17 @@ test('after one fresh tab also contains a draft, the next start blocks without c
     ],
   });
   const first=await f.execute({action:'start',prompt:'First task'});
-  assert.equal(first.status,'blocked');
-  assert.equal(f.calls.created.length,1,'one bounded fresh-tab attempt');
+  assert.equal(first.status,'blocked','the draft in the first new tab is preserved');
+  assert.equal(f.calls.created.length,1);
   const second=await f.execute({action:'start',prompt:'Second task'});
-  assert.equal(second.status,'blocked');
-  assert.match(second.message,/no additional tab opened/i);
-  assert.equal(f.calls.created.length,1,'do not accumulate another empty window per queued task');
+  assert.equal(second.status,'sent');
+  assert.equal(f.calls.created.length,2);
+  for(const tab of f.calls.created) {
+    assert.equal(tab.url,HOME);
+    assert.equal(tab.active,true);
+  }
+  assert.deepEqual(f.calls.updated,[],'existing draft tabs are not reused');
+  assert.equal(f.calls.removed,undefined,'existing draft tabs are not closed');
 });
 
 test('Frame 0 removed after Send is recovered only from a matching read-only job marker',async()=>{
