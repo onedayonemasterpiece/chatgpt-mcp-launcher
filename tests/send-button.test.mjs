@@ -9,7 +9,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
                   transientUrls=[],answeringPolls=0,enterDelivers=false,reformat=t=>t,pasteAtStart=false,
                   commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false,
                   reasoning=undefined,reasoningSemantic=true,reasoningVisual=true,
-                  reasoningSpaceActivates=true,reasoningClickActivates=true}={}) {
+                  reasoningSpaceActivates=true,reasoningClickActivates=true,reasoningDepth=0}={}) {
  // Each read of a transient address counts as time passing; the final one stays.
  let clock=0;
  let current=href; const queue=[];
@@ -46,7 +46,11 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
      q==='span'&&reasoning!==undefined?[reasoningLabel]:
      q==='button[type="submit"]'&&!noButton?[button]:[],
    requestSubmit:()=>{state.nativeSubmits++;if(nativeSubmits)delivered();}};
- const editor={id:'prompt-textarea',innerText:draft,textContent:'',isConnected:true,parentElement:form,
+ let editorParent=form;
+ for(let depth=0;depth<reasoningDepth;depth++) {
+   editorParent={parentElement:editorParent,querySelectorAll:()=>[],contains:node=>form.contains(node)};
+ }
+ const editor={id:'prompt-textarea',innerText:draft,textContent:'',isConnected:true,parentElement:editorParent,
    getBoundingClientRect:visible,getAttribute:()=>null,
    matches:selector=>selector==='[data-testid="composer-text-input"]',
    closest:selector=>selector==='form'&&!noForm?form:null,
@@ -119,6 +123,18 @@ test('reasoning mode is turned on with focused Space before Send',async()=>{
  assert.equal(f.state.reasoningKeydowns,1);
  assert.equal(f.state.reasoningKeyups,1);
  assert.equal(f.state.reasoningClicks,0,'Space activated the control without a second toggle');
+ assert.equal(f.state.clicks,1);
+ assert.match(result.message,/Reasoning mode enabled and verified/);
+});
+
+test('reasoning label is found beyond eight nested composer wrappers',async()=>{
+ const f=fixture({reasoning:'off',noForm:true,reasoningDepth:12});
+ const result=await f.run({action:'start',prompt:'deep reasoning footer',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningFocuses,1);
+ assert.equal(f.state.reasoningKeydowns,1);
+ assert.equal(f.state.reasoningKeyups,1);
+ assert.equal(f.state.reasoningClicks,0);
  assert.equal(f.state.clicks,1);
  assert.match(result.message,/Reasoning mode enabled and verified/);
 });
