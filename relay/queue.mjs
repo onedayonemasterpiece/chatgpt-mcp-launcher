@@ -15,7 +15,7 @@ const PLUGIN_URL = /^https:\/\/chatgpt\.com\/settings\/plugins-settings\/plugin_
 const JOB_HISTORY_TARGET = 500;
 const MAX_PROMPT = 30_000;
 const MAX_CONTINUATIONS = 5;
-const BOOK_CONCURRENCY = 4;
+const BOOK_CONCURRENCY = 8;
 const BOOK_WORK_MS = 3 * 60 * 60_000;
 const BOOK_SILENCE_MS = 20 * 60_000;
 const BOOK_INTERNAL = Symbol('book relay tick'); // cannot be supplied over MCP JSON
@@ -196,7 +196,7 @@ export class FileQueue {
   // silenceMs: no report from the agent for this long after started/progress
   // means "unconfirmed"; confirmMs: the same for a sent prompt never confirmed.
   constructor(file, devices, {now=()=>Date.now(),random=Math.random,silenceMs=30*60_000,confirmMs=10*60_000,seal=null,bookConcurrency=BOOK_CONCURRENCY,bookWorkMs=BOOK_WORK_MS}={}) {
-    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>5)throw Error('book concurrency must be0–5');
+    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>8)throw Error('book concurrency must be0–8');
     this.bookConcurrency=bookConcurrency;
     this.file = file;
     this.devices = devices;
@@ -988,8 +988,22 @@ export class FileQueue {
     });
   }
   activeBooks() {
-    return this.#state.book_tasks.filter(t=>t.state==='active').slice(0,this.bookConcurrency)
-      .map(t=>({book_task_id:t.id,ingestion_id:t.books[t.index].ingestion_id}));
+    const now=this.now();
+    const active=this.#state.book_tasks.filter(t=>t.state==='active').map((task,index)=>{
+      const job=this.#state.jobs.find(j=>j.id===task.job_id)||
+        this.#state.request_receipts.find(r=>r.job.id===task.job_id)?.job;
+      const noNewPages=Number.isInteger(task.activity?.accepted_pages)&&
+        Number.isInteger(job?.book_accepted_pages_at_creation)&&
+        task.activity.accepted_pages<=job.book_accepted_pages_at_creation;
+      // Yield a slot only after two confirmed no-page replacements AND a fresh,
+      // still-silent RKB snapshot for the current window. Open tabs alone never count.
+      const yielded=!!job&&(task.no_progress_new_chats||0)>=2&&noNewPages&&
+        this.#bookSilent(task,job,now);
+      return {task,index,yielded};
+    });
+    return active.sort((a,b)=>Number(a.yielded)-Number(b.yielded)||a.index-b.index)
+      .slice(0,this.bookConcurrency)
+      .map(({task})=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id}));
   }
   bookPower() {
     const now=this.now();

@@ -67,14 +67,14 @@ test('model callback proves delivery after a browser composer block without a re
 });
 
 test('book power follows complete TEXT/SEM growth, not launches or status traffic',async t=>{
-  const f=await fixture(t,{bookConcurrency:5});const first=await f.start();await f.deliver(first);
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
   const sample=async(completed_pages,accepted_pages=completed_pages)=>f.q.bookActivity({
     book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
     last_operation_at:new Date(f.now()).toISOString(),accepted_pages,completed_pages});
   await sample(0);assert.equal(f.q.bookPower().productive_books,0);
   await sample(0,4);assert.equal(f.q.bookPower().productive_books,0,'TEXT alone is not complete');
   await sample(4);assert.equal(f.q.bookPower().productive_books,1);
-  assert.equal(f.q.bookPower().target_books,5);
+  assert.equal(f.q.bookPower().target_books,8);
   f.advance(20*60_000+1);await sample(4);
   assert.equal(f.q.bookPower().productive_books,0,'status refresh does not renew page production');
   const notices=f.q.pendingBookNotices().filter(n=>n.kind==='no_progress');
@@ -127,7 +127,7 @@ test('a legacy device cycle preserves work start and assigned rest for every exi
 });
 
 
-async function fixture(t,{random=Math.random,bookConcurrency=4,bookWorkMs}={}) {
+async function fixture(t,{random=Math.random,bookConcurrency=8,bookWorkMs}={}) {
   const dir=await mkdtemp(join(tmpdir(),'launcher-book-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,'queue.json');
@@ -567,6 +567,56 @@ test('two confirmed replacements without a new RKB operation emit ONE warning, s
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);
   assert.equal(f.q.status(first.job_id).book_task.no_progress_new_chats,0,
     'newly accepted page resets the no-progress streak');
+});
+
+
+test('a book yields its slot only after repeated no-page handoffs and a fresh silent current window',async t=>{
+  const f=await fixture(t,{bookConcurrency:1});
+  const stalled=await f.start([{ingestion_id:ING1}],'stalled-book');
+  const waiting=await f.start([{ingestion_id:ING2}],'waiting-book');
+  assert.deepEqual(f.q.activeBooks().map(book=>book.book_task_id),[stalled.job_id]);
+  await f.deliver(stalled);
+  const activity=state=>f.q.bookActivity({
+    book_task_id:stalled.job_id,
+    state,
+    ...(state==='staged'?{next_action:'continue_pages'}:state==='processing'?{next_action:'wait'}:{}),
+    last_operation_at:new Date(f.now()-60_000).toISOString(),
+    accepted_pages:14,
+    completed_pages:0,
+    next_cursor:'14'
+  });
+  await activity('staged');
+  for(const [index,url] of [[1,NEXT],[2,THIRD]]) {
+    f.advance(21*60_000);
+    await activity('staged');
+    await f.q.tick();
+    const replacement=await f.q.claim('desktop');
+    assert.equal(replacement?.book_task_id,stalled.job_id);
+    assert.equal(replacement.handoff_reason,'book_silent');
+    await f.q.report('desktop',{job_id:replacement.id,status:'sent',chat_url:url});
+    await f.q.tick();
+    assert.equal(f.q.status(stalled.job_id).book_task.no_progress_new_chats,index);
+  }
+  assert.deepEqual(f.q.activeBooks().map(book=>book.book_task_id),[stalled.job_id],
+    'a newly opened replacement is not idle before it has had time to import');
+
+  await activity('processing');
+  assert.deepEqual(f.q.activeBooks().map(book=>book.book_task_id),[stalled.job_id],
+    'processing/wait does not prove that source data stopped arriving');
+  await activity('unavailable');
+  assert.deepEqual(f.q.activeBooks().map(book=>book.book_task_id),[stalled.job_id],
+    'unavailable RKB does not prove that source data stopped arriving');
+
+  f.advance(21*60_000);
+  await f.q.bookActivity({
+    book_task_id:stalled.job_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(f.now()).toISOString(),accepted_pages:14,completed_pages:0,next_cursor:'14'
+  });
+  assert.deepEqual(f.q.activeBooks().map(book=>book.book_task_id),[waiting.job_id],
+    'two confirmed no-page replacements plus a fresh 20-minute silent RKB snapshot yield the slot');
+  await f.q.tick();
+  assert.equal((await f.q.claim('desktop')).id,waiting.job_id,
+    'the next book starts instead of opening another window for the stalled import');
 });
 
 test('retry of an unsent silent-book handoff keeps book ownership and automatic continuation',async t=>{
@@ -1151,9 +1201,9 @@ test('a single refusal is retried once; progress after the retry keeps the book 
   assert.equal(f.q.pendingBookNotices().length,0);
 });
 
-for(const slots of [1,2,4,5])test(`${slots} staged book slots preserve excess queues until a slot completes`,async t=>{
+for(const slots of [1,2,4,5,8])test(`${slots} staged book slots preserve excess queues until a slot completes`,async t=>{
   const f=await fixture(t,{bookConcurrency:slots});const tasks=[];
-  for(const [n,id] of [ING1,ING2,ING3,...[4,5,6,7].map(n=>'77777777-aaaa-bbbb-cccc-99999999999'+n)].entries())
+  for(const [n,id] of [ING1,ING2,ING3,...[4,5,6,7,8,9].map(n=>'77777777-aaaa-bbbb-cccc-99999999999'+n)].entries())
     tasks.push(await f.start([{ingestion_id:id}],'capacity-'+n));
   assert.equal(f.q.activeBooks().length,slots);
   for(let n=0;n<slots;n++)await f.deliver(tasks[n],'https://chatgpt.com/c/capacity-'+n);
@@ -1162,12 +1212,12 @@ for(const slots of [1,2,4,5])test(`${slots} staged book slots preserve excess qu
   await f.activity(tasks[0],'finalized');await f.q.tick();
   assert.equal((await f.q.claim('desktop')).id,tasks[slots].job_id);
   const persisted=JSON.parse(await readFile(f.file,'utf8'));
-  assert.equal(persisted.book_tasks.length,7,'no book or prompt is discarded to enforce capacity');
+  assert.equal(persisted.book_tasks.length,9,'no book or prompt is discarded to enforce capacity');
 });
 
 
-test('rollout capacity rejects an accidental return to six windows',()=>{
-  assert.throws(()=>new FileQueue('unused',{}, {bookConcurrency:6}),/book concurrency/i);
+test('book concurrency rejects values above eight',()=>{
+  assert.throws(()=>new FileQueue('unused',{}, {bookConcurrency:9}),/book concurrency/i);
 });
 
 
