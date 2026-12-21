@@ -26,9 +26,11 @@ if [[ -f "$STATE" ]]; then
 import {readFileSync} from 'node:fs';
 const s=JSON.parse(readFileSync(process.env.LAUNCHER_EXISTING_QUEUE,'utf8'));
 if(!Array.isArray(s.jobs))throw new Error('Invalid existing queue schema');
-const active=s.jobs.filter(j=>j.status==='queued'||j.status==='claimed');
-if(active.length)throw new Error('Refusing to interrupt '+active.length+' queued/claimed job(s)');
-console.log('Preflight: no queued or claimed jobs');
+const queued=s.jobs.filter(j=>j.status==='queued');
+const claimed=s.jobs.filter(j=>j.status==='claimed');
+if(claimed.length)throw new Error('Refusing to interrupt '+claimed.length+' claimed job(s)');
+// Queued jobs are durable in this same queue file, which is backed up below.
+console.log('Preflight: no claimed jobs; preserving '+queued.length+' queued job(s)');
 JS
 fi
 mkdir -p -m 0700 "$BACKUP_DIR"
