@@ -868,7 +868,7 @@ test('cached-schema repeated safety refusal stops a sent successor, including af
     await f.q.modelReport({job_id:reader.id,status:'done'});
     await f.q.tick();
     const successorId=f.q.status(first.job_id).book_task.current_job_id;
-    const sent=await f.deliver({job_id:successorId});
+    const sent=await f.deliver({job_id:successorId},NEXT);
     await f.q.modelReport({job_id:sent.id,status:'started'});
     const refusal='failure_kind=client_safety_rejection. Script error: OpenAI client blocked book_ingest(status).';
     let q=f.q;
@@ -890,7 +890,7 @@ test('cached-schema repeated safety refusal stops a sent successor, including af
     const stop=await q.claim('desktop');
     assert.equal(stop?.action,'book_stop','sent successor needs the existing exact Stop');
     assert.equal(stop.after_job_id,sent.id);
-    assert.equal(stop.chat_url,THIRD);
+    assert.equal(stop.chat_url,NEXT);
     await q.report('desktop',{job_id:stop.id,status:'stopped',chat_url:THIRD});
     const prior=JSON.parse(await readFile(f.file,'utf8')).jobs
       .filter(j=>j.book_task_id===first.job_id&&['start','continue'].includes(j.action)).length;
@@ -1282,7 +1282,7 @@ for(const mode of ['pre_send','unknown','model_started'])test(`book fresh-chat d
   assert.equal(next.action,'start');
   assert.equal(next.chat_url,null);
   assert.equal(next.previous_chat_url,CHAT);
-  await f.q.report('desktop',{job_id:next.id,status:mode==='unknown'?'needs_review':'blocked',
+  await f.q.report('desktop',{job_id:next.id,status:mode==='unknown'||mode==='pre_send'?'needs_review':'blocked',
     message:mode==='pre_send'?'Composer contents changed before submission; draft left for manual review':'Browser delivery outcome unavailable',
     page_state:{url_kind:'home',composer:'present',composer_text:mode==='pre_send'?'our_prompt':'empty',answering:false,user_messages:0,assistant_messages:0}});
   if(mode==='model_started')await f.q.modelReport({job_id:next.id,status:'started'});
