@@ -169,3 +169,30 @@ GitHub main `relay/server.mjs` действительно объявляет у 
 Нужно обновить инструменты приложения Launcher в ChatGPT через его настройки (**«Обновить инструменты» / “Refresh tools”**), затем проверить, что схема `chatgpt_start` действительно содержит `book` и доступен `chatgpt_refresh_plugin_tools`. После обновления запустить пять отдельных `chatgpt_start(book=...)` — один ID на задачу, исключив уже зарегистрированный `e58451fe-893f-49ad-9e18-080a9339c700`. Затем обязательно проверить durable queue readback, фактическое создание новых окон и TEXT+SEM-прогресс. Само создание пяти задач не является приёмкой: каждая должна дойти до RKB `finalized/done`.
 
 Пока инструментальная схема не обновлена, этот блокер не устранять обходом через обычные чаты, ручную передачу RKB-команд или создание новых ingestion.
+
+
+## Журнал 2026-12-22: попытка живого запуска пяти независимых книг
+
+Проверка выполнена после восстановления Relay, 2026-12-21 22:23–22:28 UTC (локальная дата владельца — 2026-12-22).
+
+### Наблюдаемое состояние
+
+- Chrome device online; `commands_enabled=true`, `heartbeat_current_session=true`, `runtime_integrity=ok`. Активный и установленный revision: `b6b51b51432eec8e97f5a75dd7b65c87463f656b`; extension 0.3.18.
+- systemd user services `chatgpt-launcher-tunnel.service` и `chatgpt-launcher.service` в состоянии active/running. Текущий Relay process: PID 1340, release directory `50a3f33bc6226f9b341117fb7d083817f84ac141`.
+- Launcher status по-прежнему показывает только одну активную книжную задачу: `book_task_id=94526144-c93f-4cb5-bf2f-4e68c188617c`, `ingestion_id=e58451fe-893f-49ad-9e18-080a9339c700`, `total_books=1`; 34 TEXT accepted, 32 TEXT+SEM completed, 2 SEM pending; RKB activity `processing/wait`; `no_progress_new_chats=2`. Это не пять параллельных книг.
+- Шесть известных ingestion ID проверены через `book_ingest(status)`: `245c08e2-375b-4826-9102-c16d967fa481`, `c03b7fc4-ba24-4b1d-8953-51844cccc017`, `0881f6eb-d28b-40b1-8030-b878797d53fc`, `151b2b79-f25f-45da-81e1-da08fc02d3ef`, `e58451fe-893f-49ad-9e18-080a9339c700`, `62890149-6320-4ef5-817c-5458d66b2c73`. Все вернули `state=processing`, `next_action=wait`, сообщение `Target warming; resume book_ingest(status)`, без cursor и tail refs. Статус RKB не равен регистрации книжной задачи Launcher.
+
+### Точная причина, по которой массовый запуск не состоялся в этой сессии
+
+- В исходнике `relay/server.mjs` текущего GitHub main схема `chatgpt_start` содержит `book` с `books[]` и обязательным `continuation_prompt`. Там же в TOOL_LIST есть `chatgpt_refresh_plugin_tools`.
+- Реально подключённая в данной сессии схема `mcp__Chatgpt_task_lancher__chatgpt_start` объявляет только `prompt/effort/slack_thread_url/device_id/request_id`, с `additionalProperties=false`; поля `book` нет. Инструмента `chatgpt_refresh_plugin_tools` в подключённом списке также нет.
+- Проверочный вызов одной независимой задачи для `245c08e2-375b-4826-9102-c16d967fa481` был отклонён локальной схемой до обращения к Relay: `Additional properties are not allowed ('book' was unexpected)`. Следовательно, он не создал job, книжную задачу или новое окно. Повторять его без обновления схемы бессмысленно.
+- Попытка открыть страницу настроек плагинов в отдельном браузерном профиле получила HTTP 403 challenge; подключённый локальный Browser не предоставил originating browser context. Обходить защитную страницу нельзя.
+- Host inventory DevCoveer не зарегистрировал health endpoint, Relay log target или MCP manifest target; их live readback здесь недоступен. Это отдельно от подтверждённого статуса systemd и Chrome.
+- Для уведомлений найден уже используемый Launcher общий тред РКБ: `https://mira-projects.slack.com/archives/C0C8RT9JB2P/p1792868771439369`. Новые каналы и треды не создавались.
+
+### Результат и следующий обязательный шаг
+
+**Пять книг не запущены.** Не выдавать пять обычных чатов за пять durable `book_task`. Текущая сессия доказала несовпадение схемы подключённого инструмента с исходником Relay. Перед стартом нужно обновить tools/schema подключённого Launcher-приложения так, чтобы `chatgpt_start` принимал `book`, а затем проверить живой вызов и статус. После этого использовать существующую задачу `e58451fe…` как один слот только пока она остаётся active, и добавить четыре отдельные задачи по разным ingestion ID (не один список из пяти). Для каждой проверить отдельные `book_task_id`, `job_id`, `chat_id`, обновление TEXT+SEM counters и финальный RKB `finalized/done`.
+
+Проверка схемы и отказ до отправки не меняли код, конфигурацию, RKB ingestion или состояние очереди. Никакие новые книжные задачи этой попыткой не созданы.
