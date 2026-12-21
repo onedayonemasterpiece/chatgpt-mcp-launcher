@@ -36,7 +36,7 @@ test('a completed book rollover without its new address starts the next reader w
   assert.equal(await q.claim('desktop'),null,'a running reader must not be replaced');
   await assert.rejects(q.enqueue({action:'continue',chat_url:CHAT,prompt:'Do not resend',request_id:'manual'}),
     /new chat address still needs review/,'the generic uncertain-address fence stays intact');
-  f.advance(21*60_000); // The existing replacement throttle has elapsed during this reader.
+  f.advance(61*60_000); // The existing replacement throttle has elapsed during this reader.
   await q.modelReport({job_id:rollover.id,status:'blocked',summary:'MCP images no longer display; current turn ended'});
   await activity(18);await q.tick();
   const next=await q.claim('desktop');
@@ -75,7 +75,7 @@ test('book power follows complete TEXT/SEM growth, not launches or status traffi
   await sample(0,4);assert.equal(f.q.bookPower().productive_books,0,'TEXT alone is not complete');
   await sample(4);assert.equal(f.q.bookPower().productive_books,1);
   assert.equal(f.q.bookPower().target_books,5);
-  f.advance(20*60_000+1);await sample(4);
+  f.advance(60*60_000+1);await sample(4);
   assert.equal(f.q.bookPower().productive_books,0,'status refresh does not renew page production');
   const notices=f.q.pendingBookNotices().filter(n=>n.kind==='no_progress');
   assert.equal(notices.length,1,'existing notice reports loss of complete-page production');
@@ -127,7 +127,7 @@ test('a legacy device cycle preserves work start and assigned rest for every exi
 });
 
 
-async function fixture(t,{random=Math.random,bookConcurrency=4,bookWorkMs}={}) {
+async function fixture(t,{random=Math.random,bookConcurrency=5,bookWorkMs}={}) {
   const dir=await mkdtemp(join(tmpdir(),'launcher-book-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,'queue.json');
@@ -248,7 +248,7 @@ test('queue wait does not consume a delivered reader silence interval',async t=>
   f.advance(16*60_000);await f.deliver(first);await f.q.modelReport({job_id:first.job_id,status:'started'});
   f.advance(5*60_000);await f.activity(first,'staged',new Date(queuedAt).toISOString(),0);
   await f.q.tick();assert.equal(await f.q.claim('desktop'),null,'a freshly started reader must not get a premature replacement');
-  f.advance(15*60_000);await f.activity(first,'staged',new Date(queuedAt).toISOString(),0);
+  f.advance(56*60_000);await f.activity(first,'staged',new Date(queuedAt).toISOString(),0);
   await f.q.tick();const next=await f.q.claim('desktop');
   assert.ok(next);assert.notEqual(next.id,first.job_id);assert.equal(next.book_task_id,first.job_id);
 });
@@ -300,10 +300,10 @@ test('a pruned final book receipt still drives the existing ordinary handoff',as
     state.request_receipts.push({device_id:job.device_id,request_id:job.request_id,
       action:job.action,job:{...receipt,archived:true}});
     await writeFile(f.file,JSON.stringify(state));
-    f.advance(21*60_000);
+    f.advance(61*60_000);
     const restored=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});await restored.initialize();
     await restored.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
-      last_operation_at:new Date(f.now()-21*60_000).toISOString(),accepted_pages:0});
+      last_operation_at:new Date(f.now()-61*60_000).toISOString(),accepted_pages:0});
     await restored.tick();
     const next=await restored.claim('desktop');
     if(blocked)assert.equal(next,null,'an archived blocked summary cannot be inferred as permission to continue');
@@ -391,13 +391,13 @@ test('30-minute active reading creates no browser probes or short tasks; real tu
   assert.equal(await f.q.claim('desktop'),null,'one in-flight continuation');
 });
 
-test('20 minutes only with staged/continue_pages and RKB last_operation_at: one successor',async t=>{
+test('60 minutes only with staged/continue_pages and RKB last_operation_at: one successor',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   await f.deliver(first);
   const previous=new Date(f.now()-60_000).toISOString();
   await f.activity(first,'staged',previous);
-  f.advance(21*60_000);
+  f.advance(61*60_000);
   await f.q.bookActivity({book_task_id:first.job_id,state:'unavailable'});
   await f.q.tick();
   assert.equal(await f.q.claim('desktop'),null,'unavailable RKB cannot start a replacement or browser probe');
@@ -488,7 +488,7 @@ test('retired book tabs close after confirmed replacement or finalization, with 
   const first=await f.start();
   await f.deliver(first);
   const oldOp=new Date(f.now()).toISOString();
-  f.advance(21*60_000);
+  f.advance(61*60_000);
   await f.activity(first,'staged',oldOp);
   await f.q.tick();
   await f.q.closeRetiredBookChats();
@@ -526,14 +526,14 @@ test('retired book tabs close after confirmed replacement or finalization, with 
   assert.equal(await recovered.claim('desktop'),null,'owner draft is left alone without repeated probes');
 });
 
-test('two confirmed replacements without a new RKB operation emit ONE warning, stay active, throttle 20min',async t=>{
+test('two confirmed replacements without a new RKB operation emit ONE warning, stay active, throttle 60min',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   await f.deliver(first);
   const oldOp=new Date(f.now()-60_000).toISOString();
   await f.activity(first,'staged',oldOp);
   for(const [index,url] of [[1,NEXT],[2,THIRD]]) {
-    f.advance(21*60_000);
+    f.advance(61*60_000);
     await f.activity(first,'staged',oldOp);
     await f.q.tick();
     const replacement=await f.q.claim('desktop');
@@ -575,7 +575,7 @@ test('retry of an unsent silent-book handoff keeps book ownership and automatic 
   await f.deliver(first);
   await f.q.modelReport({job_id:first.job_id,status:'started'});
   const oldOp=new Date(f.now()).toISOString();
-  f.advance(21*60_000);
+  f.advance(61*60_000);
   await f.activity(first,'staged',oldOp);
   await f.q.tick();
   const handoff=await f.q.claim('desktop');
@@ -631,7 +631,7 @@ test('book progress keeps its chat after 90 minutes; empty turns wait for existi
   await f.q.modelReport({job_id:next.id,status:'done'});
   await f.q.tick();
   assert.equal(await f.q.claim('desktop'),null,'no immediate empty continuation loop');
-  f.advance(19*60_000);
+  f.advance(59*60_000);
   await f.activity(first,'staged',lastOperation,21);
   await f.q.tick();
   const replacement=await f.q.claim('desktop');
@@ -684,13 +684,15 @@ test('RKB failed/blocker completes a one-book list with error; processing/wait n
   assert.equal(f.q.pendingBookNotices()[0].kind,'book_failure');
 });
 
-test('loopback RKB GET sends dedicated principal, credential UUID and epoch; exact contract',async t=>{
+test('loopback RKB GET supports per-book snapshots and discovery inventory with one dedicated principal',async t=>{
   const received=[];
   const remote=createServer((req,res)=>{
     received.push({url:req.url,method:req.method,headers:req.headers});
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify({state:'staged',next_action:'continue_pages',
-      last_operation_at:'2026-10-30T06:00:00Z',accepted_pages:14,next_cursor:'40'}));
+    res.end(JSON.stringify(req.url==='/internal/import/activity'
+      ? {books:[]}
+      : {state:'staged',next_action:'continue_pages',
+        last_operation_at:'2026-10-30T06:00:00Z',accepted_pages:14,completed_pages:14,next_cursor:'40'}));
   });
   await new Promise(resolve=>remote.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>remote.close(resolve)));
@@ -712,6 +714,12 @@ test('loopback RKB GET sends dedicated principal, credential UUID and epoch; exa
   assert.equal(received[0].headers['x-rkb-service-credential'],ING1);
   assert.equal(received[0].headers['x-rkb-service-epoch'],'1');
   assert.equal(received[0].headers.authorization,'Bearer '+process.env.LAUNCHER_RKB_ACTIVITY_TOKEN);
+  const inventory=await reader();
+  assert.deepEqual(inventory,{books:[]});
+  assert.equal(received.length,2);
+  assert.equal(received[1].url,'/internal/import/activity',
+    'discovery uses the same protected endpoint without an ingestion_id');
+  assert.equal(received[1].headers.authorization,'Bearer '+process.env.LAUNCHER_RKB_ACTIVITY_TOKEN);
   process.env.LAUNCHER_RKB_ACTIVITY_URL='http://public.example/internal/import/activity';
   assert.throws(()=>bookActivityReaderFromEnv(),/loopback/);
 });
@@ -963,8 +971,98 @@ test('late client safety report from prior book cannot stop already advanced ing
   assert.equal(newBook.book_index,1);
 });
 
+test('RKB discovery queues only hour-idle staged books once and requires current Chrome heartbeat',async t=>{
+  const f=await fixture(t);
+  const old=minutes=>new Date(f.now()-minutes*60_000).toISOString();
+  const inventory={books:[
+    {ingestion_id:ING1,state:'staged',next_action:'continue_pages',last_operation_at:old(61),accepted_pages:20},
+    {ingestion_id:ING2,state:'staged',next_action:'continue_pages',last_operation_at:old(180),accepted_pages:50},
+    {ingestion_id:ING3,state:'staged',next_action:'continue_pages',last_operation_at:old(61),accepted_pages:0},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee01',state:'staged',next_action:'continue_pages',
+      last_operation_at:old(59),accepted_pages:12},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee02',state:'processing',next_action:'wait',
+      last_operation_at:old(600),accepted_pages:100},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee03',state:'finalized',next_action:'done',
+      last_operation_at:old(600),accepted_pages:100},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee04',state:'staged',next_action:'continue_pages',
+      last_operation_at:null,accepted_pages:0}
+  ]};
+  assert.deepEqual(await f.q.discoverBooks(inventory),
+    {queued:0,reason:'launcher_not_ready'},'no current Chrome heartbeat means no launch');
+  assert.equal(f.q.activeBooks().length,0);
+  const heartbeat=await f.q.observeHeartbeat('desktop',{
+    type:'heartbeat',schema_version:1,commands_enabled:true,runtime_integrity:'ok',
+    active_revision:null,installed_revision:null,manifest_version:'0.3.18',
+    runtime_loaded_at:new Date().toISOString(),updater:{state:'current'}
+  },null);
+  assert.equal(heartbeat.online,true);
+  assert.equal(heartbeat.heartbeat_current_session,true);
+  const first=await f.q.discoverBooks(inventory);
+  assert.equal(first.queued,3);
+  assert.equal(first.job_ids.length,3);
+  assert.equal(f.q.activeBooks().length,3);
+  const saved=JSON.parse(await readFile(f.file,'utf8'));
+  assert.equal(saved.book_tasks.length,3,'each discovered ingestion is durable before Chrome delivery');
+  for(const id of first.job_ids) {
+    const job=f.q.status(id);
+    assert.equal(job.action,'start');
+    assert.equal(job.effort,'high');
+    assert.equal(job.chat_url,null,'each discovered book starts in a new conversation');
+    assert.equal(job.book_task.state,'active');
+  }
+  const again=await f.q.discoverBooks(inventory);
+  assert.equal(again.queued,0,'a repeated inventory cannot duplicate a saved ingestion task');
+  assert.equal(JSON.parse(await readFile(f.file,'utf8')).book_tasks.length,3);
+});
 
-
+test('existing relay timer discovers an abandoned RKB book and persists one new-chat task',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-auto-discovery-'));
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const inventoryCalls=[];
+  const {queue,server}=await makeRelay({
+    file:join(dir,'state.json'),mcpToken:'relay-test-token-00000000000000000000',
+    devices:{desktop:DEVICE},tickMs:15,deliveryMs:100_000,bookNotifier:null,
+    bookActivityReader:async ingestion_id=>{
+      if(ingestion_id===undefined) {
+        inventoryCalls.push(now);
+        return {books:[{
+          ingestion_id:ING3,state:'staged',next_action:'continue_pages',
+          last_operation_at:new Date(now-61*60_000).toISOString(),
+          accepted_pages:18,completed_pages:18,next_cursor:'19'
+        }]};
+      }
+      return {state:'staged',next_action:'continue_pages',
+        last_operation_at:new Date(now-61*60_000).toISOString(),
+        accepted_pages:18,completed_pages:18,next_cursor:'19'};
+    }
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{
+    await new Promise(resolve=>server.close(resolve));
+    await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:20});
+  });
+  await new Promise(resolve=>setTimeout(resolve,35));
+  assert.equal(inventoryCalls.length,0,'relay does not auto-launch while Chrome has no current heartbeat');
+  const heartbeat=await queue.observeHeartbeat('desktop',{
+    type:'heartbeat',schema_version:1,commands_enabled:true,runtime_integrity:'ok',
+    active_revision:null,installed_revision:null,manifest_version:'0.3.18',
+    runtime_loaded_at:new Date().toISOString(),updater:{state:'current'}
+  },null);
+  now=Date.parse(heartbeat.last_seen_at)+61_000;
+  for(let i=0;i<50&&queue.activeBooks().length===0;i++)
+    await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(inventoryCalls.length,1);
+  assert.equal(queue.activeBooks().length,1);
+  assert.equal(queue.activeBooks()[0].ingestion_id,ING3);
+  await queue.discoverBooks({books:[]});
+  const saved=JSON.parse(await readFile(queue.file,'utf8'));
+  assert.equal(saved.book_tasks.length,1,'relay inventory discovery is saved in the existing durable queue');
+  const job=queue.status(saved.book_tasks[0].id);
+  assert.equal(job.status,'queued');
+  assert.equal(job.effort,'high');
+  assert.equal(job.chat_url,null,'the new book task is a fresh ChatGPT conversation');
+});
 
 
 
@@ -972,8 +1070,8 @@ test('silent registered reader is replaced without browser Stop or manual reconc
   const f=await fixture(t);
   const first=await f.start();await f.deliver(first);
   await f.q.modelReport({job_id:first.job_id,status:'started'});
-  await f.activity(first);f.advance(20*60_000);
-  await f.activity(first,'staged',new Date(f.now()-20*60_000).toISOString());
+  await f.activity(first);f.advance(60*60_000);
+  await f.activity(first,'staged',new Date(f.now()-60*60_000).toISOString());
   await f.q.tick();
   const next=await f.q.claim('desktop');
   assert.equal(next?.action,'start');
@@ -1038,7 +1136,7 @@ test('an undelivered initial reader with zero RKB operations recovers without an
   for(const uncertain of [false,true]) {
     const f=await fixture(t);const first=await f.start();
     if(uncertain){const claimed=await f.q.claim('desktop');await f.q.report('desktop',{job_id:claimed.id,status:'needs_review',message:'Browser delivery outcome unavailable'});}
-    f.advance(21*60_000);
+    f.advance(61*60_000);
     await f.q.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',last_operation_at:null,accepted_pages:0,next_cursor:'0'});
     await f.q.tick();const next=await f.q.claim('desktop');
     assert.equal(next?.action,'start');
@@ -1273,7 +1371,7 @@ test('temporary six-hour reader window continues at three hours and rests at six
       next_action:'continue_pages',last_operation_at:new Date(f.now()).toISOString(),
       accepted_pages:20,completed_pages,next_cursor:'20'});
     await activity(10);
-    f.advance(21*60_000);
+    f.advance(61*60_000);
     await activity(grows?11:10);await f.q.tick();
     const next=await f.q.claim('desktop');
     if(grows)assert.equal(next,null,'new complete page keeps its reader');

@@ -160,7 +160,8 @@ export function bookActivityReaderFromEnv() {
     endpoint.username||endpoint.password)throw Error('RKB activity URL must be loopback /internal/import/activity');
   return async ingestionId=>{
     const url=new URL(endpoint);
-    url.searchParams.set('ingestion_id',ingestionId);
+    if(ingestionId!==undefined&&ingestionId!==null)
+      url.searchParams.set('ingestion_id',ingestionId);
     const response=await fetch(url,{headers:{
       Authorization:'Bearer '+token,
       'X-RKB-Service':'launcher-import-watch',
@@ -168,7 +169,10 @@ export function bookActivityReaderFromEnv() {
       'X-RKB-Service-Epoch':epoch
     },signal:AbortSignal.timeout(3_000)});
     if(!response.ok)throw Error('RKB activity HTTP '+response.status);
-    return response.json();
+    const result=await response.json();
+    if(ingestionId===undefined&&(!result||!Array.isArray(result.books)))
+      throw Error('RKB activity inventory contract invalid');
+    return result;
   };
 }
 export function bookNoticeText(task) {
@@ -224,6 +228,20 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
       const pollBooks=bookActivityReader&&Date.now()-bookPolledAt>=60_000;
       if(pollBooks) {
         bookPolledAt=Date.now();
+        const device=queue.deviceStatus('desktop');
+        if(device.online&&device.heartbeat_current_session&&
+          device.commands_enabled===true&&device.runtime_integrity==='ok') {
+          try {
+            const inventory=await bookActivityReader();
+            const discovered=await queue.discoverBooks(inventory);
+            if(discovered.queued)console.log(JSON.stringify({
+              event:'rkb_books_discovered',queued:discovered.queued
+            }));
+          } catch(err) {
+            // Discovery failure must not stop known book tasks from progressing.
+            console.error('RKB book discovery',err?.message);
+          }
+        }
         for(const book of queue.activeBooks()) {
           try {
             const result=await bookActivityReader(book.ingestion_id);
