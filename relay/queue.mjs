@@ -16,7 +16,8 @@ const JOB_HISTORY_TARGET = 500;
 const MAX_PROMPT = 30_000;
 const MAX_CONTINUATIONS = 5;
 const BOOK_CONCURRENCY = 4;
-const BOOK_WORK_MS = 3 * 60 * 60_000;
+const BOOK_WORK_MS = 8 * 60 * 60_000;
+const BOOK_REST_MS = 60 * 60_000;
 const BOOK_SILENCE_MS = 20 * 60_000;
 const BOOK_DISCOVERY_SILENCE_MS = 60 * 60_000;
 const BOOK_INTERNAL = Symbol('book relay tick'); // cannot be supplied over MCP JSON
@@ -88,8 +89,9 @@ export function callbackFooter(jobId) {
 }
 // Import rules live in the RKB MCP instructions; this adds only what MCP cannot know.
 // Owner requires the original reader rests before safe mass import resumes.
-const BOOK_FOOTER = ' Импортируй книгу по инструкциям MCP RKB одним длительным ходом: страница, пакет '+
-  'и processing/wait — не повод закончить ответ. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
+const BOOK_FOOTER = ' Импортируй книгу по инструкциям MCP RKB до продуктового завершения: TEXT-страница сама по себе не означает готовность — '+
+  'для каждой принятой страницы должна завершиться SEM-семантика. Продолжай status/continue до авторитетного RKB state=finalized и next_action=done; '+
+  'не объявляй книгу завершённой при staged, processing/wait или semantic_pending_pages>0. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
   'Если OpenAI явно отклонил вызов book_ingest клиентской проверкой безопасности, вызови '+
   'chatgpt_report(status=blocked, failure_kind=client_safety_rejection, summary=точный текст отказа; '+
   'без поля failure_kind начни summary с "failure_kind=client_safety_rejection. "). Ходы в Slack не публикуй.';
@@ -235,10 +237,12 @@ export class FileQueue {
   }
   #bookSilent(task,job,now) {
     const activity=task.activity;
-    const last=Date.parse(Number.isInteger(activity?.completed_pages)
-      ?activity.last_completed_page_at||activity.page_progress_observed_at
+    const last=Date.parse(Number.isInteger(activity?.completed_pages)&&activity.completed_pages>0
+      ?activity.last_completed_page_at||activity.page_progress_observed_at||activity.last_operation_at||job.created_at
       :activity?.last_operation_at||job.created_at);
-    return activity?.state==='staged'&&activity.next_action==='continue_pages'&&
+    const recentRkbActivity=(activity?.recent_operation_count||0)>=3&&
+      now-Date.parse(activity?.last_operation_at||'')<BOOK_SILENCE_MS;
+    return !recentRkbActivity&&activity?.state==='staged'&&activity.next_action==='continue_pages'&&
       now-Date.parse(activity.checked_at||'')<=7*60_000&&Number.isFinite(last)&&
       now-last>=BOOK_SILENCE_MS&&now-Date.parse(job.model_started_at||
         (job.status==='sent'?job.reported_at:null)||job.claimed_at||job.created_at)>=BOOK_SILENCE_MS;
@@ -254,7 +258,7 @@ export class FileQueue {
         (task.activity?.state==='processing'||this.#unfinishedBookTurns(task).length>0));
       const lastWork=Math.max(Date.parse(job?.model_finished_at||job?.reported_at||job?.created_at||''),
         Date.parse(task?.activity?.last_operation_at||job?.created_at||''));
-      if(!working&&now-lastWork>=90*60_000) { // existing maximum rest was already fully served
+      if(!cycle.resume_at&&!working&&now-lastWork>=90*60_000) { // idle time can satisfy rest only before one is assigned
         delete this.#state.book_cycles[taskId];changed=true;continue;
       }
       if(cycle.resume_at) {
@@ -268,7 +272,7 @@ export class FileQueue {
           changed=true;
         }
         if(working)continue; // finish this window’s issued turns before its full rest
-        cycle.resume_at=lastWork+(35+Math.floor(this.random()*56))*60_000;
+        cycle.resume_at=now+BOOK_REST_MS;
         changed=true;
       }
     }
@@ -581,7 +585,8 @@ export class FileQueue {
         request_id:requestId||null,status:'queued',created_at:now,
         ...((book||(internalBook&&args.book_task_id))?{book_task_id:book?jobId:args.book_task_id,
           book_index:book?0:args.book_index,
-          book_accepted_pages_at_creation:args.book_accepted_pages_at_creation??null}:{}),
+          book_accepted_pages_at_creation:args.book_accepted_pages_at_creation??null,
+          book_completed_pages_at_creation:args.book_completed_pages_at_creation??null}:{}),
         ...(action==='reconcile'?{reconcile_of:reviewSource.id}:{}),
         ...(action==='book_stop'?{after_job_id:args.after_job_id}:{}),
         ...(rollOver?{delivery_action:'start',previous_chat_url:target,
@@ -627,6 +632,7 @@ export class FileQueue {
       ...(original.chat_url?{chat_url:original.chat_url}:{}),
       ...(original.book_task_id?{book_task_id:original.book_task_id,book_index:original.book_index,
         book_accepted_pages_at_creation:original.book_accepted_pages_at_creation,
+        book_completed_pages_at_creation:original.book_completed_pages_at_creation,
         book_replacement:!!original.handoff_reason,book_stale:original.handoff_reason==='book_silent',
         [BOOK_INTERNAL]:true}:{}),
       request_id:key});
@@ -998,11 +1004,28 @@ export class FileQueue {
       const stamp=data.last_operation_at==null?null:safeDate(data.last_operation_at);
       if(data.last_operation_at!=null&&!stamp)throw Error('Invalid RKB last_operation_at');
       const previous=task.activity?.last_operation_at||null;
+      const operationChanged=!!stamp&&(!previous||stamp>previous);
+      const priorOperationAt=Date.parse(previous||'');
+      const recentOperationCount=operationChanged&&Number.isFinite(priorOperationAt)&&
+        this.now()-priorOperationAt<=BOOK_SILENCE_MS
+          ?(task.activity?.recent_operation_count||1)+1
+          :operationChanged?1:(task.activity?.recent_operation_count||0);
       const unchanged=stamp===previous&&data.accepted_pages===task.activity?.accepted_pages;
+      const hasSemanticSnapshot=Number.isInteger(data.semantic_pending_pages)&&data.semantic_pending_pages>=0;
       const measured=Number.isInteger(data.completed_pages)&&data.completed_pages>=0;
-      const completed=measured?data.completed_pages:task.activity?.completed_pages;
+      // Compatibility with old RKB readers/tests is limited to snapshots that
+      // have no SEM field at all. The new reader always supplies both counters;
+      // in that contract TEXT-only acceptance can never finish a turn.
+      const completed=measured?data.completed_pages:
+        (!hasSemanticSnapshot&&Number.isInteger(data.accepted_pages)?data.accepted_pages:task.activity?.completed_pages);
+      const totalPages=Number.isInteger(data.total_pages)&&data.total_pages>=0
+        ?data.total_pages:(task.activity?.total_pages??null);
+      const semanticPending=Number.isInteger(data.semantic_pending_pages)&&data.semantic_pending_pages>=0
+        ?data.semantic_pending_pages:(task.activity?.semantic_pending_pages??null);
       const growing=measured&&Number.isInteger(task.activity?.completed_pages)&&completed>task.activity.completed_pages;
-      const observedAt=task.activity?.page_progress_observed_at||new Date(this.now()).toISOString();
+      const current=this.#state.jobs.find(j=>j.id===task.job_id)||
+        this.#state.request_receipts.find(r=>r.job.id===task.job_id)?.job;
+      const observedAt=task.activity?.page_progress_observed_at||stamp||current?.created_at||new Date(this.now()).toISOString();
       const completedAt=growing?new Date(this.now()).toISOString():task.activity?.last_completed_page_at||null;
       if(growing||(!Number.isInteger(completed)&&Number.isInteger(data.accepted_pages)&&
         Number.isInteger(task.activity?.accepted_pages)&&data.accepted_pages>task.activity.accepted_pages)) {
@@ -1010,12 +1033,16 @@ export class FileQueue {
         task.no_progress_alert_id=null;
         task.no_progress_notified_id=null;
       }
-      const current=this.#state.jobs.find(j=>j.id===task.job_id);
       if(current&&current.book_accepted_pages_at_creation==null&&Number.isInteger(data.accepted_pages))
         current.book_accepted_pages_at_creation=data.accepted_pages;
+      if(current&&current.book_completed_pages_at_creation==null&&Number.isInteger(completed))
+        current.book_completed_pages_at_creation=completed;
       task.activity={state,next_action:state==='unavailable'?null:data.next_action,
         last_operation_at:stamp&&(!previous||stamp>previous)?stamp:previous,
+        recent_operation_count:growing?0:recentOperationCount,
+        total_pages:totalPages,
         accepted_pages:Number.isInteger(data.accepted_pages)?data.accepted_pages:(task.activity?.accepted_pages??null),
+        semantic_pending_pages:semanticPending,
         ...(Number.isInteger(completed)?{completed_pages:completed,page_progress_observed_at:observedAt,
           last_completed_page_at:completedAt}:{}),
         next_cursor:typeof data.next_cursor==='string'?data.next_cursor:null,
@@ -1081,9 +1108,13 @@ export class FileQueue {
       current_book_index:task.index,total_books:task.books.length,
       current_job_id:task.job_id,last_operation_at:task.activity?.last_operation_at||null,
       activity_state:task.activity?.state||null,next_action:task.activity?.next_action||null,
+      total_pages:task.activity?.total_pages??null,
       accepted_pages:task.activity?.accepted_pages??null,next_cursor:task.activity?.next_cursor||null,
-      completed_pages:task.activity?.completed_pages??null,last_completed_page_at:task.activity?.last_completed_page_at||null,
+      completed_pages:task.activity?.completed_pages??null,
+      semantic_pending_pages:task.activity?.semantic_pending_pages??null,
+      last_completed_page_at:task.activity?.last_completed_page_at||null,
       no_progress_new_chats:task.no_progress_new_chats||0,
+      terminal_reason:task.terminal_reason||null,
       terminal_summary:task.terminal_summary||null,last_enqueue_error:task.last_enqueue_error||null,
       rest_until:task.state==='active'?this.#restUntil(task.id):null};
   }
@@ -1193,14 +1224,15 @@ export class FileQueue {
         }
         changed=true;continue;
       }
-      // Count only confirmed replacement chats; a newly accepted RKB page
-      // resets the streak in bookActivity(). No successful start -> no alarm.
+      // Count only confirmed replacement chats; a newly TEXT+SEM-complete RKB page
+      // resets the streak in bookActivity(). TEXT-only receipt growth is not progress.
       if(job.status==='sent'&&job.result_chat_url&&job.handoff_reason&&!job.book_handoff_counted&&
         job.book_index===task.index) {
         job.book_handoff_counted=true;changed=true;
         if(activity?.state==='staged'&&activity.next_action==='continue_pages'&&
-          Number.isInteger(job.book_accepted_pages_at_creation)&&
-          activity.accepted_pages<=job.book_accepted_pages_at_creation) {
+          Number.isInteger(job.book_completed_pages_at_creation)&&
+          Number.isInteger(activity.completed_pages)&&
+          activity.completed_pages<=job.book_completed_pages_at_creation) {
           task.no_progress_new_chats=(task.no_progress_new_chats||0)+1;
           if(task.no_progress_new_chats>=2&&!task.no_progress_alert_id)
             task.no_progress_alert_id=randomUUID();
@@ -1211,8 +1243,9 @@ export class FileQueue {
       const runnable=activity?.state==='staged'&&activity.next_action==='continue_pages'&&now-checked<=7*60_000;
       const finished=runnable&&job.status==='sent'&&(MODEL_FINAL.includes(job.model_status)||!!job.page_completed_at)&&
         checked>=Date.parse(job.model_finished_at||job.page_completed_at||job.created_at)&&
-        Number.isInteger(job.book_accepted_pages_at_creation)&&
-        activity.accepted_pages>job.book_accepted_pages_at_creation;
+        Number.isInteger(job.book_completed_pages_at_creation)&&
+        Number.isInteger(activity.completed_pages)&&
+        activity.completed_pages>job.book_completed_pages_at_creation;
       const stale=this.#bookSilent(task,job,now);
       const composerUnsent=job.action==='continue'&&job.status==='blocked'&&!job.model_status&&
         job.message==='Composer contents changed before submission; draft left for manual review'&&
@@ -1226,6 +1259,22 @@ export class FileQueue {
         job.page_state.user_messages===0&&job.page_state.assistant_messages===0;
       const silent=unsent||(stale&&!finished)||retry||
         (job.status==='expired'&&job.message==='Book rest'&&job.action==='start'&&!job.chat_url);
+      if(silent&&!finished&&(task.no_progress_new_chats||0)>=2) {
+        const reason='no_progress_after_two_replacements';
+        const accepted=Number.isInteger(activity?.accepted_pages)?activity.accepted_pages:'unknown';
+        const completed=Number.isInteger(activity?.completed_pages)?activity.completed_pages:'unknown';
+        const total=Number.isInteger(activity?.total_pages)?activity.total_pages:'unknown';
+        const semanticPending=Number.isInteger(activity?.semantic_pending_pages)?activity.semantic_pending_pages:'unknown';
+        const summary='Stopped before a third replacement chat: two confirmed automatic replacement chats produced no new TEXT+SEM-complete page. '+
+          'RKB snapshot: completed '+completed+'/'+total+' pages; TEXT accepted '+accepted+'; SEM pending '+semanticPending+'. '+
+          'The ingestion remains unfinished in RKB and requires diagnosis; automatic retries are disabled for this task.';
+        task.state='failed';task.terminal_reason=reason;task.terminal_summary=summary;
+        job.book_failure_reason=reason;
+        console.log(JSON.stringify({event:'book_failure',book_task_id:task.id,job_id:job.id,
+          ingestion_id:task.books[task.index].ingestion_id,reason,completed_pages:completed,total_pages:total,
+          accepted_pages:accepted,semantic_pending_pages:semanticPending}));
+        changed=true;continue;
+      }
       const url=job.result_chat_url||(job.delivery_action==='start'?null:job.chat_url);
       if(this.#bookPaused(task.id,now))continue;
       if(silent||finished) {
@@ -1238,7 +1287,8 @@ export class FileQueue {
           const next=await this.#enqueue({action:url?'continue':'start',
             ...(url?{chat_url:url}:{}),prompt:bookPrompt(task,task.index),device_id:task.device_id,
             request_id:'book-next-'+job.id,book_task_id:task.id,book_index:task.index,
-            book_accepted_pages_at_creation:activity?.accepted_pages??null,book_replacement:replacement,
+            book_accepted_pages_at_creation:activity?.accepted_pages??null,
+            book_completed_pages_at_creation:activity?.completed_pages??null,book_replacement:replacement,
             book_stale:silent,[BOOK_INTERNAL]:true});
           if(retry)console.log(JSON.stringify({event:'book_safety_retry',book_task_id:task.id,
             refused_job_id:job.id,job_id:next.job_id,ingestion_id:task.books[task.index].ingestion_id}));
