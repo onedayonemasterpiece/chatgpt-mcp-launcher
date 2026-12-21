@@ -262,3 +262,53 @@ GitHub main `relay/server.mjs` действительно объявляет у 
 После этих исправлений — отдельно зарегистрировать пять разных ingestion как пять независимых durable `book_task`, наблюдать реальный TEXT+SEM-прирост и завершить каждую через RKB `finalized/done`. До этого пять книг не запускались/не подтверждены как работающие параллельно.
 
 Эта проверка была read-only: server release, systemd config, credentials, ingestion и очередь не изменялись. Единственное изменение — добавление данного журнала в PR #142.
+
+
+## 9. Исправление и live deployment — 2026-12-22
+
+### Исправлена доставка именно в новый чат
+
+Владелец верно указал на ошибку трактовки: одного `delivery_action=start` недостаточно, если в задании остаётся старый `action=continue` и прежний URL беседы. На старом Relay browser driver выбирал вкладку по `job.action`, поэтому специальный флаг нового чата не гарантировал ухода из старой сессии.
+
+- PR #141 уже содержал серверное исправление: автоматический книжный handoff переводит старое продолжение в эффективный `start`, а browser получает `chat_url=null`, не URL прежней беседы.
+- PR #143 исправил только deploy guard: разрешает deployment при durable `queued` jobs, если нет ни одного `claimed`; прежняя очередь резервно копируется до перезапуска. Claimed-задания по-прежнему блокируют rollout.
+- PR #143: https://github.com/onedayonemasterpiece/chatgpt-mcp-launcher/pull/143. Merge commit: `3736af94de408576363116ad04cf302487076021`.
+- Проверки до merge: полный Launcher test suite **242/242 passed**; GitHub workflow #50917644671 — **success**.
+- Штатный `tools/deploy-existing-relay.sh` завершился успешно. Preflight: `0 claimed`, сохранено `8 queued` книжных стартов. MCP discovery подтвердил 14 инструментов; health HTTP 200.
+- Live systemd readback после deployment: `chatgpt-launcher.service` active/running, PID 39068, WorkingDirectory `/home/dev/projects/launcher-auto-resume-main-wt`; процесс Relay действительно запущен из этого checkout, а не из старого release `50a3f33…`.
+
+### Первый фактический новый чат после rollout
+
+- Job/book_task: `bf8fcd86-3b76-4eaa-8448-3d59e8f22a7f`.
+- Существующий ingestion: `1565e1b5-493c-42fb-bf4a-ba4a2abf5abe`; новая запись ingestion не создавалась.
+- При dispatch у job `chat_url=null`; после подтверждённой отправки Launcher вернул новый `chat_id=6b29acd0-1730-83eb-9448-8685918d1535` и `result_chat_url=https://chatgpt.com/c/6b29acd0-1730-83eb-9448-8685918d1535`. В списке чатов новая запись имеет этот job как `source_job_id`; старый чат не передавался как цель отправки.
+- Статус job: `sent`, `model_status=started`; модель сообщила, что проверяет существующий ingestion и продолжит его без дубля. Это доказывает доставку в новую беседу, но не завершённую страницу.
+- Последний RKB readback этого ingestion: `state=staged`, `next_action=continue_pages`, `next_cursor=118`, `source_archive_status=verified`; предупреждение `native_source_stage_requires_review`. RKB требует продолжить с сохранённого cursor и исправить отклонённый unpublished packet, не повторяя ранее принятые страницы. На момент readback новая принятая TEXT+SEM-страница ещё не подтверждена.
+
+### Восемь отдельных durable book tasks в очереди
+
+После rollout проверены восемь независимых `book_task`, каждая со своим ingestion ID. Это восемь задач в очереди, **не восемь уже работающих книг**:
+
+| book_task_id / job_id | ingestion_id | RKB readback на 2026-12-21/22 UTC |
+|---|---|---|
+| `bf8fcd86-3b76-4eaa-8448-3d59e8f22a7f` | `1565e1b5-493c-42fb-bf4a-ba4a2abf5abe` | `staged/continue_pages`, cursor 118, `native_source_stage_requires_review` |
+| `4e57ecfd-4354-447d-9957-a6eef23c7bc9` | `a528e8fa-1f89-4c7d-b011-b3c6fa862f3b` | `needs_review/continue_pages`, cursor 24; требуется исправить semantic input принятой страницы |
+| `09e04bbe-e875-4246-8b82-f1537b5ece9c` | `4a762c75-7424-414c-91d0-b02e49b6c195` | `staged/continue_pages`, cursor отсутствует; требуется чтение и визуальная проверка |
+| `19ccd1c9-2fff-42a7-9634-67f76638c21a` | `e4d3f6fa-e4d8-4953-9511-c8c49bc689c7` | `staged/continue_pages`, cursor отсутствует; требуется чтение и визуальная проверка |
+| `2dee0460-73e6-4d88-a9d7-7361f5bae4f9` | `b1e74114-d145-4dd8-8635-6c4dc5a8fa53` | `staged/continue_pages`, cursor 311; предыдущий packet принят, research continuation pending |
+| `191d0ca3-f91c-4751-a1a8-a6778d5e3386` | `20c5f042-c8ff-4061-838c-37b3d695d462` | `staged/continue_pages`, cursor 104; предыдущий packet принят, research continuation pending |
+| `712f48fc-64e7-41b7-ad7a-d0893183d89f` | `aea88b9a-03a2-4cf4-ba7d-4e08abcdd91c` | `staged/continue_pages`, cursor 111, `native_source_packet_requires_review` |
+| `8bff78e7-388e-4eec-911e-04c2ee7cb5fc` | `203c027d-7484-4bd0-8d49-40128be1393b` | `needs_review/continue_pages`, cursor 80; требуется исправить semantic input принятой страницы |
+
+На момент этой записи только первая задача получила подтверждённый новый ChatGPT chat и `model_status=started`; остальные семь остаются очередью. Health после deployment показывал `target_books=5`, `productive_books=0`; более поздний health показывал `queued=12`, также `productive_books=0`. Значения очереди и целевой ёмкости не заменяют фактический TEXT+SEM-прирост.
+
+### Остаточные блокеры — не объявлять массовый импорт принятым
+
+1. **RKB activity reader всё ещё не подключён к Relay.** В protected service config отсутствуют `LAUNCHER_RKB_ACTIVITY_URL`, `LAUNCHER_RKB_SERVICE_CREDENTIAL_ID` и `LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH`. Без owner-scoped read-only service identity Relay не может регулярно получать inventory и per-ingestion progress. В этом проходе credential не выпускался, protected config не менялся.
+2. **Подключённая schema ChatGPT всё ещё не содержит `chatgpt_start(book)`.** Исходник Relay умеет принять поле `book`, но client-side tool schema в текущем соединении остаётся старой. Восемь ранее созданных durable tasks уже существуют; для дальнейшего создания задач и корректного управления schema остаётся синхронизировать приложение Launcher. Settings page в доступном отдельном browser-контексте показывала challenge; обход не выполнялся.
+3. **RKB возвращает разные recovery-состояния.** Для каждой из восьми книг нужно следовать собственному `next_cursor`/semantic correction пути. Нельзя массово повторять stage, пересоздавать ingestion или пропускать отклонённые пакеты без визуального readback.
+4. **Старая задача `e58451fe-893f-49ad-9e18-080a9339c700` переведена Launcher в terminal failed** с причиной `no_progress_after_two_replacements`: 34 TEXT accepted, 32 TEXT+SEM completed, 2 SEM pending из 352. Это не успешное завершение книги и не RKB `finalized/done`; дальнейшие автоматические замены для этой task остановлены.
+
+### Итоговый статус на момент записи
+
+Исправление Relay, deployment и отправка **одной** задачи в доказанно новую беседу выполнены. Массовая приёмка по пяти одновременно работающим книгам **не достигнута**: нет подтверждённого прироста TEXT+SEM страниц по пяти задачам, нет пяти productive books и нет набора RKB `finalized/done`. Следующий проверяемый результат — первая принятая TEXT+SEM-страница для `1565e1b5-493c-42fb-bf4a-ba4a2abf5abe`, затем независимый запуск и наблюдение остальных задач.
