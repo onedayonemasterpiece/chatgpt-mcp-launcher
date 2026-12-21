@@ -891,7 +891,7 @@ test('cached-schema repeated safety refusal stops a sent successor, including af
     assert.equal(stop?.action,'book_stop','sent successor needs the existing exact Stop');
     assert.equal(stop.after_job_id,sent.id);
     assert.equal(stop.chat_url,NEXT);
-    await q.report('desktop',{job_id:stop.id,status:'stopped',chat_url:THIRD});
+    await q.report('desktop',{job_id:stop.id,status:'stopped',chat_url:NEXT});
     const prior=JSON.parse(await readFile(f.file,'utf8')).jobs
       .filter(j=>j.book_task_id===first.job_id&&['start','continue'].includes(j.action)).length;
     f.advance(25*60_000);
