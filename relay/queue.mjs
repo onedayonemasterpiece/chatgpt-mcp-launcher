@@ -590,7 +590,9 @@ export class FileQueue {
         ...(action==='reconcile'?{reconcile_of:reviewSource.id}:{}),
         ...(action==='book_stop'?{after_job_id:args.after_job_id}:{}),
         ...(rollOver?{delivery_action:'start',previous_chat_url:target,
-          handoff_prefix:prefix,handoff_reason:internalBook&&args.book_stale?'book_silent':count===null?'unknown_count':'limit_reached'}:{})
+          handoff_prefix:prefix,handoff_reason:internalBook&&args.book_stale?'book_silent':count===null?'unknown_count':'limit_reached'}:{}),
+        ...(internalBook&&action==='start'&&args.book_previous_chat_url&&canonicalChatUrl(args.book_previous_chat_url)
+          ?{delivery_action:'start',previous_chat_url:canonicalChatUrl(args.book_previous_chat_url)}:{})
       };
       this.#state.jobs.push(job);
       if(internalBook&&args.book_replacement) job.handoff_reason||='book_silent';
@@ -1284,8 +1286,8 @@ export class FileQueue {
         if(replacement&&task.last_replacement_at&&
           now-Date.parse(task.last_replacement_at)<BOOK_SILENCE_MS)continue;
         try {
-          const next=await this.#enqueue({action:url?'continue':'start',
-            ...(url?{chat_url:url}:{}),prompt:bookPrompt(task,task.index),device_id:task.device_id,
+          const next=await this.#enqueue({action:'start',
+            ...(url?{book_previous_chat_url:url}:{}),prompt:bookPrompt(task,task.index),device_id:task.device_id,
             request_id:'book-next-'+job.id,book_task_id:task.id,book_index:task.index,
             book_accepted_pages_at_creation:activity?.accepted_pages??null,
             book_completed_pages_at_creation:activity?.completed_pages??null,book_replacement:replacement,
@@ -1409,6 +1411,12 @@ export class FileQueue {
       }
       if(changed)await this.#save();
       if(!job)return null;
+      // Old persisted book continuations must not reopen an exhausted conversation.
+      // Promote only an as-yet-unclaimed queue entry; ordinary chat continues are untouched.
+      if(job.book_task_id&&job.action==='continue'&&!job.delivery_action) {
+        job.delivery_action='start';
+        job.previous_chat_url=job.chat_url;
+      }
       job.status='claimed';
       job.claimed_at=new Date(this.now()).toISOString();
       await this.#save();
