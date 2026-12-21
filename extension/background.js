@@ -396,6 +396,16 @@ async function execute(job) {
     return {status:observed.status,chat_url:observed.chat_url||null,message:observed.message||'',
       execution_evidence:observed.execution_evidence==='page_completed'?'page_completed':'unknown'};
   }
+  let exactReconcileTab=null;
+  if(job.action==='reconcile'&&job.chat_url) {
+    // A book observer may inspect an existing tab, but must never open or focus a retired one.
+    const matches=(await chrome.tabs.query({url:'https://chatgpt.com/c/*'}))
+      .filter(t=>Number.isInteger(t.id)&&validChatUrl(t.url)&&sameConversationUrl(t.url,job.chat_url));
+    if(matches.length!==1)return {status:'read',chat_url:null,
+      delivery_evidence:'unknown',evidence_kind:'unconfirmed',execution_evidence:'unknown',
+      message:'Exact conversation is not uniquely available; no tab was opened or focused'};
+    exactReconcileTab=matches[0];
+  }
   if(job.action==='reconcile'&&!job.chat_url) {
     // Scan existing conversations only; the page driver returns marker evidence, never text.
     const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/c/*'}))
@@ -420,7 +430,7 @@ async function execute(job) {
       evidence_kind:found.evidence_kind,
       execution_evidence:found.execution_evidence==='page_completed'?'page_completed':'unknown'};
   }
-  const tab=await openChatTab(job);
+  const tab=exactReconcileTab||await openChatTab(job);
   if(tab?.blocked) return {status:'blocked',message:tab.message};
   await awaitTab(tab.id);
   if(job.action==='open')return {status:'opened',chat_url:job.chat_url,
