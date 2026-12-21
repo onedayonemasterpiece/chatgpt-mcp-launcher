@@ -419,6 +419,22 @@ test('a queued reconcile job performs no Send and forwards only boolean evidence
   assert.equal(out.execution_evidence,'page_completed');
   assert.deepEqual(f.calls.injections,[38,38]);
   assert.deepEqual(f.calls.created,[]);
+  assert.deepEqual(f.calls.updated,[],'read-only reconcile never activates the old conversation tab');
+  assert.deepEqual(f.calls.windows,[],'read-only reconcile never changes the focused window');
+});
+
+test('exact URL reconcile never opens or focuses a missing retired tab',async()=>{
+  const f=fixture([{id:39,url:OTHER}],{recoveryEvidence:{status:'read',chat_url:CHAT,
+    delivery_evidence:'sent',evidence_kind:'user_message_marker',execution_evidence:'page_completed'}});
+  const out=await f.execute({action:'reconcile',chat_url:CHAT,
+    verify_job_id:'6ed884fe-1026-4728-2017-d6c47282017a'});
+  assert.equal(out.status,'read');
+  assert.equal(out.chat_url,null);
+  assert.equal(out.delivery_evidence,'unknown');
+  assert.deepEqual(f.calls.created,[]);
+  assert.deepEqual(f.calls.updated,[]);
+  assert.deepEqual(f.calls.windows,[]);
+  assert.deepEqual(f.calls.injections,[]);
 });
 
 test('unknown start without URL reconciles only a unique exact marker in already-open Chrome tabs',async t=>{
