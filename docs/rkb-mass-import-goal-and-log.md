@@ -445,3 +445,39 @@ Net production line budget and live release state will be recorded after the PR 
 - During the 23:45 UTC read-only inspection, RKB journal showed active BGE control dispatch/result-ack and source-history/original-caption phases. Do not restart the MCP service while a page/native command is pending; verify the live phase is settled first.
 - Verified actual ingestion ID for book_task 49c05b4e-16e3-429f-9b74-26ecb2e79d7f is 151b2b79-f25f-45da-81e1-da08fc02d3ef (not the older mistyped UUID previously copied into this journal). RKB direct status: staged/continue_pages, cursor 57, 57 TEXT+SEM-complete pages; last model job failed on client JSON schema before accepted stage, so page 58 must be resumed without replaying prior pages.
 - Launcher MCP tools currently exposed in this ChatGPT tool context still show the simple chatgpt_start(prompt, ...) contract; the local Relay's updated chatgpt_start(book.books[].title) schema has not been verified as refreshed in the connected caller. Do not send a book payload to a stale schema. After Relay deploy, verify the registered MCP tool schema at its source and refresh the connected integration through its existing mechanism, if available.
+
+
+## 12.2. Ротация bearer заблокирована; текущая live-работа — 2026-12-22
+
+### Текущая конфигурация activity reader
+
+- RKB descriptor существует: /home/dev/.local/state/regional-knowledge-base/launcher-import-activity.json, mode 0600, codec rkb.import-activity-reader.v1, service launcher-import-watch.
+- personal_auth_cli service list --service-id launcher-import-watch запущен в реальном environment RKB PID 3326 и подтвердил: credential существует, enabled, descriptor ID/epoch совпадают, scope operation import_activity, owner scope совпадает с текущим connected profile. Срок действия — до Unix timestamp 1824890241.4068165.
+- В /home/dev/.config/chatgpt-launcher/secrets.env mode 0600 уже есть URL, credential ID и epoch, но LAUNCHER_RKB_SERVICE_TOKEN отсутствует/пуст. Ограниченный поиск 251 JSON-файла только в /home/dev/.local/state/regional-knowledge-base и /home/dev/.config/chatgpt-launcher не нашёл output JSON старого token с совпадающим credential ID.
+- Сохранённый auth store содержит только token digest; восстановить bearer из него нельзя. Поэтому для Relay требуется штатная credential rotation с новым 0600 output file, обновлением RKB descriptor и Relay secrets.env.
+- Попытка запустить такую запись через owner-authorized write task была заблокирована системным security boundary до выполнения файловой записи. Не обходить отказ другим shell/plugin каналом; никаких новых credentials не выпускалось, descriptor/secret files не изменялись, старый credential не отзывался.
+- RKB reader source из merged main уже установлен в registered active-release file alias import_activity_reader (source main blob SHA 8cce156637fa441545880b0e72002a504f126adf, installed release file SHA 1e6b2904…). RKB process PID 3326 не перезапускался. В local journal видны GET /internal/import/activity с 200 OK, но без успешного credential check через Relay их нельзя приписать рабочему Relay watcher.
+
+### Launcher release state
+
+- Runtime checkout /home/dev/projects/launcher-auto-resume-main-wt переключён fast-forward на чистый main commit c45bee26a7b683846bd3f0c2e4151b3b490dbff9 (PR #144). git_state: clean, ahead=0, behind=0.
+- Фактический Relay process всё ещё PID 39068, запущен 2026-12-21 22:47:07 UTC из этого checkout до переключения; рестарта не было. Поэтому 8-minute source change / required-title schema / receipt merge ещё не активны в running process.
+- Relay private config status: activity URL / credential ID / epoch есть в secrets.env, bearer отсутствует. bookActivityReaderFromEnv() не может быть доказанно создан из текущего environment; не объявлять liveness watchdog подключённым.
+- Merged Relay MCP schema в relay/server.mjs действительно содержит chatgpt_start.book.books[].title как required и chatgpt_close_chat с busy-tab guard. Но connected ChatGPT tool schema здесь ещё старая; chatgpt_refresh_plugin_tools из нового Relay манифеста ещё не вызван.
+
+### Актуальная browser/RKB работа (не закрывать активные окна)
+
+- Chrome device online (heartbeat_current_session=true, commands enabled, runtime integrity ok).
+- Книга 1565e1b5-493c-42fb-bf4a-ba4a2abf5abe: RKB staged/continue_pages, cursor 144, принятый пакет опубликован.
+- Книга 151b2b79-f25f-45da-81e1-da08fc02d3ef, book_task 49c05b4e-16e3-429f-9b74-26ecb2e79d7f: cursor 57, 57 TEXT+SEM complete. Новый successor чат 6b29bbe1-26f8-83eb-a6ec-30f8add1c61e доставлен; старый чат 6b29b6b4-92fc-83eb-bace-5f17f6e1e668 закрыт receipt Closed 1 tab(s). Модель нового чата подтвердила started; не заменять.
+- Книга 0881f6eb-d28b-40b1-8030-b878797d53fc: needs_review/continue_pages, cursor109. Требуется существующий accepted_page semantic-correction route; не пропускать и не replay-ить.
+- Книга 245c08e2-375b-4826-9102-c16d967fa481: cursor69, 68 TEXT+SEM complete; модель последним сообщением описала повторную попытку page70 с исправлением metadata, но durable outcome после этого не подтверждён; продолжающееся окно 6b29b279-0ea8-83eb-aebc-a4cec69f8320 не закрывать.
+- Книга c03b7fc4-ba24-4b1d-8953-51844cccc017: cursor68, 68 TEXT+SEM complete; current model job b6d4c86d-c529-4cbc-a4ad-27baef0924f2 сообщил processing/wait для page65 native stage; last model progress 23:54:03 UTC. Не повторять native command и не перезапускать RKB, пока он не разрешится.
+- Новый chat 6b29b322… для книги 1565… остаётся видимым, старый 6b29acd0… закрыт. Применяется существующий closeRetiredBookChats(); вручную не закрывать текущие responding tabs.
+
+### Следующий безопасный шаг
+
+- Не трогать активные book/native operations.
+- Для восстановления watcher требуется owner-authorized secured credential/token-file rotation через существующий personal_auth_cli, затем согласованное обновление descriptor и Relay private env. Автоматизированная запись сейчас blocked; не делать обходной записи.
+- Только после получения valid bearer и проверки owner GET=200 / foreign-owner GET=403 — обновить Relay environment, дождаться безопасного момента для restart, запустить Relay из main, проверить health + свежие per-book snapshots и дождаться автоматических новых windows. Затем refresh connected MCP tool schema штатным механизмом и проверить первый prompt с названием и packet guidance.
+- Текущий результат: source/PR/test changes merged; Launcher main checked out; active work continues in existing windows; full updated liveness release is not deployed because protected bearer rotation is blocked.
