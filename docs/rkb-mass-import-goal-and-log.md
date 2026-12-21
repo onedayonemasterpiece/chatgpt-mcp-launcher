@@ -203,3 +203,57 @@ GitHub main `relay/server.mjs` действительно объявляет у 
 - `chatgpt_task_status(job_id=778b31ea-35a4-44cc-a734-9156fecbdf93)` вернул связанную `book_task` всё ещё `active`, `total_books=1`, тот же `e58451fe…`; текущий job `execution=unconfirmed`, `model_status=progress`, последний model report `2026-12-21T20:44:56.107Z`, RKB `processing/wait`, 34 accepted / 32 completed / 2 SEM pending. Это не подтверждённое продолжение работы в момент readback.
 - Запрос статуса по исходному `book_task_id=94526144-c93f-4cb5-bf2f-4e68c188617c` ответил `Job not found`; текущая связь с задачей сохранилась на дочернем job выше.
 - После неудачного вызова с дополнительным полем `book` повторный device status показал online=true, но last_job остался обычным `read`; новый job/chats не появились. Значит отклонение схемой произошло до приёма Relay, без побочного эффекта.
+
+
+## 8. Дополнительная проверка серверного запуска — 2026-12-22
+
+Этот раздел дополняет предыдущий readback и фиксирует факты, полученные после остановки владельцем очередной сессии из-за наблюдения за окном ChatGPT. Старые записи выше сохраняются как исторические receipts; этот раздел — более поздняя проверка и уточнение deployment/runtime.
+
+### Окно `6b298aa3-b7f8-83eb-a257-762d00ab27c7`
+
+По точному receipt Launcher:
+
+- job `c3912606-9853-4a8a-bbe8-2535474ec9d2`, создан `2026-12-21T20:22:14Z`;
+- `delivery_action=start`, причина `book_silent`;
+- предыдущий чат: `6b29826e-585c-83eb-a43e-656054796911`;
+- новый `result_chat_url`: `https://chatgpt.com/c/6b298aa3-b7f8-83eb-a257-762d00ab27c7`;
+- Relay сообщил: `New chat created via Send button`, delivery подтверждена в `20:23:06Z`.
+
+Следовательно, именно этот URL был **новым successor-чатом**, а не повторным открытием того же чата. Но это был специальный handoff после `book_silent`, а не доказательство корректности обычного продолжения после завершённого хода. Job остался `model_status=started` / `execution=unconfirmed`; последняя зафиксированная активность RKB по его книге — 62 завершённые страницы из 104 в `22:11:56Z`, `processing/wait`, без RKB `finalized/done`. Его `book_task_id=90293545-5919-40e0-88ac-8f1341adb242` содержал ровно одну книгу `c03b7fc4-ba24-4b1d-8953-51844cccc017`.
+
+### Критическое расхождение установленного Relay и Chrome
+
+- Активный systemd `chatgpt-launcher.service` работает из release-каталога `/home/dev/.local/share/chatgpt-launcher/releases/50a3f33bc6226f9b341117fb7d083817f84ac141` (PID 1340; процесс запущен `2026-12-21T22:10:35Z`).
+- SHA `50a3f33bc6226f9b341117fb7d083817f84ac141` — commit PR #139, «Resume RKB imports through TEXT+SEM completion with guarded 8h cycles».
+- GitHub compare `50a3f33…` → main `b6b51b51432eec8e97f5a75dd7b65c87463f656b` показывает main впереди на **2 коммита**. В diff входят `relay/queue.mjs`, `relay/server.mjs`, `extension/background.js` и два теста.
+- PR #141 (`b6b51b5…`) прямо исправляет обычный следующий автоматический книжный ход: он всегда отправляется как `start` в новый чат. Также read-only exact-URL reconcile больше не активирует и не фокусирует старую вкладку.
+- README в установленном release `50a3f33…` всё ещё говорит: «Обычное завершение хода отправляет следующий книжный ход в тот же чат». Это прямое подтверждение, что серверная часть PR #141 **не была развернута**. При этом Chrome сообщил active/installed revision `b6b51b5…`, manifest `0.3.18`, integrity `ok`. Установка расширения не обновила серверный Relay.
+
+Итак, наблюдение владельца по общему поведению верно: гарантированное правило «каждый автоматический следующий ход — только новый чат» не действует в работающем server Relay. Конкретный `6b298aa3…` был новым окном только потому, что старый код выполнил специальный `book_silent` replacement. Это не опровергает неисправность обычного продолжения.
+
+### RKB activity reader не подключён к Relay
+
+- RKB HTTP endpoint слушает `127.0.0.1:8000`; unauthenticated GET `/internal/import/activity` возвращает HTTP 403 `service_scope_required`. Это ожидаемый отказ без scoped service credential, а не отказ доступности endpoint.
+- В конфигурации работающей Relay-службы отсутствуют значения `LAUNCHER_RKB_ACTIVITY_URL`, `LAUNCHER_RKB_SERVICE_CREDENTIAL_ID` и `LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH`. Токен отдельно не выводился и не раскрывался.
+- Текущий `bookActivityReaderFromEnv()` возвращает `null`, если отсутствуют URL/token/credential ID/epoch; в этом случае минутный tick не выполняет ни owner-scoped inventory, ни per-ingestion activity polling.
+- Документ RKB `docs/operations/import-activity-launcher.md` описывает уже существующий штатный способ: отдельная read-only service identity `launcher-import-watch`, owner-scoped descriptor на стороне RKB и private token + metadata в protected config Relay. В данной проверке этот контур не установлен/не сконфигурирован; credentials не выпускались, файлы и systemd-конфигурация не менялись.
+- Известные шесть ingestion при последнем индивидуальном readback всё ещё отвечали `processing/wait`. Текущий `discoverBooks()` добавляет новые задачи только для `staged/continue_pages` с непустым `last_operation_at` старше 60 минут. Он не создаёт задачи для `processing/wait`. Это ожидаемое правило inventory, но вместе с отсутствующим reader означает, что эти записи сейчас не превращаются в задачи Launcher автоматически.
+
+### Дополнительные подтверждённые задачи и границы
+
+- Помимо `e58451fe-893f-49ad-9e18-080a9339c700` / `book_task_id=94526144-c93f-4cb5-bf2f-4e68c188617c` (34 TEXT accepted, 32 TEXT+SEM completed, 2 SEM pending, `processing/wait`) подтверждена отдельная однокнижная задача выше для `c03b7fc4…`.
+- Это доказывает наличие как минимум двух отдельных однокнижных задач в сохранённой истории, но не полный aggregate count активных `book_tasks`. `queued=8` в `/health` — число jobs, а не число книг.
+- Live `/health` отвечает HTTP 200 и показывает `target_books=5`, `productive_books=1`, `queued=8`. Эти значения не доказывают запуск пяти задач.
+- Подключённая ChatGPT schema `chatgpt_start` в этой сессии по-прежнему не объявляет аргумент `book` (предыдущий отказ с `Additional properties are not allowed ('book' was unexpected)` произошёл до Relay). Исходник Relay в main поле `book` поддерживает, но схема подключённого приложения пока не синхронизирована.
+
+### Вывод и следующий порядок
+
+**Массовый импорт по целевой схеме не работает и не должен объявляться запущенным.** Есть три независимых deployment/integration разрыва:
+
+1. Развернуть серверную часть Relay из main `b6b51b5…`, чтобы обычные автоматические книжные ходы всегда шли через `start` в новом чате и reconcile не фокусировал старую вкладку.
+2. Установить штатную scoped RKB activity identity/descriptor и защищённую конфигурацию уже существующей Relay-службы; не создавать отдельный сервис или второй планировщик.
+3. Синхронизировать schema подключённого Launcher-приложения с текущим Relay contract, чтобы существующий `chatgpt_start(book)` действительно был доступен вызывающему агенту.
+
+После этих исправлений — отдельно зарегистрировать пять разных ingestion как пять независимых durable `book_task`, наблюдать реальный TEXT+SEM-прирост и завершить каждую через RKB `finalized/done`. До этого пять книг не запускались/не подтверждены как работающие параллельно.
+
+Эта проверка была read-only: server release, systemd config, credentials, ingestion и очередь не изменялись. Единственное изменение — добавление данного журнала в PR #142.
