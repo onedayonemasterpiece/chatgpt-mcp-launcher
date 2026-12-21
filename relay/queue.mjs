@@ -15,9 +15,10 @@ const PLUGIN_URL = /^https:\/\/chatgpt\.com\/settings\/plugins-settings\/plugin_
 const JOB_HISTORY_TARGET = 500;
 const MAX_PROMPT = 30_000;
 const MAX_CONTINUATIONS = 5;
-const BOOK_CONCURRENCY = 5;
+const BOOK_CONCURRENCY = 4;
 const BOOK_WORK_MS = 3 * 60 * 60_000;
-const BOOK_SILENCE_MS = 60 * 60_000;
+const BOOK_SILENCE_MS = 20 * 60_000;
+const BOOK_DISCOVERY_SILENCE_MS = 60 * 60_000;
 const BOOK_INTERNAL = Symbol('book relay tick'); // cannot be supplied over MCP JSON
 const clientSafetyMarker=s=>typeof s==='string'&&
   /^failure_kind=client_safety_rejection\.\s+\S/.test(s);
@@ -87,9 +88,8 @@ export function callbackFooter(jobId) {
 }
 // Import rules live in the RKB MCP instructions; this adds only what MCP cannot know.
 // Owner requires the original reader rests before safe mass import resumes.
-const BOOK_FOOTER = ' Импортируй книгу по инструкциям MCP RKB одним длительным ходом: на каждом book_pages запрашивай batch_size=4; '+
-  'если renderer вернул меньше страниц, продолжай с выданного курсора и не пропускай страницы. '+
-  'Страница, пакет и processing/wait — не повод закончить ответ. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
+const BOOK_FOOTER = ' Импортируй книгу по инструкциям MCP RKB одним длительным ходом: страница, пакет '+
+  'и processing/wait — не повод закончить ответ. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
   'Если OpenAI явно отклонил вызов book_ingest клиентской проверкой безопасности, вызови '+
   'chatgpt_report(status=blocked, failure_kind=client_safety_rejection, summary=точный текст отказа; '+
   'без поля failure_kind начни summary с "failure_kind=client_safety_rejection. "). Ходы в Slack не публикуй.';
@@ -941,10 +941,6 @@ export class FileQueue {
     return this.#run(async()=>{
       if(!inventory||!Array.isArray(inventory.books))
         throw Error('Invalid RKB import activity inventory');
-      const device=this.deviceStatus('desktop');
-      if(!device.online||!device.heartbeat_current_session||
-        device.commands_enabled!==true||device.runtime_integrity!=='ok')
-        return {queued:0,reason:'launcher_not_ready'};
       const expected={processing:'wait',staged:'continue_pages',finalized:'done',failed:'blocker'};
       const known=new Set(this.#state.book_tasks.flatMap(task=>
         task.books.map(book=>book.ingestion_id)));
@@ -960,7 +956,7 @@ export class FileQueue {
         if(known.has(item.ingestion_id)||item.state!=='staged'||
           item.next_action!=='continue_pages') continue;
         const stamp=safeDate(item.last_operation_at);
-        if(!stamp||this.now()-Date.parse(stamp)<BOOK_SILENCE_MS) continue;
+        if(!stamp||this.now()-Date.parse(stamp)<BOOK_DISCOVERY_SILENCE_MS) continue;
         const selector={ingestion_id:item.ingestion_id};
         if(typeof item.title==='string'&&item.title.trim())
           selector.title=item.title.trim().slice(0,300);
@@ -1161,7 +1157,7 @@ export class FileQueue {
       const refusals=this.#safetyRefusals(task);
       const refusal=refusals[1]||jobs.find(j=>j.book_index===task.index&&j.book_failure_reason==='client_safety_rejection');
       const retry=!refusal&&refusals.length===1&&job===refusals[0]&&
-        now-Date.parse(job.model_finished_at||job.model_last_report_at||job.created_at)>=20*60_000;
+        now-Date.parse(job.model_finished_at||job.model_last_report_at||job.created_at)>=BOOK_SILENCE_MS;
       if(refusal) {
         await this.#recordBookSafetyFailure(task,refusal,refusal.model_summary,now);
         changed=true;

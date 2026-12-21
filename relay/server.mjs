@@ -228,19 +228,15 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
       const pollBooks=bookActivityReader&&Date.now()-bookPolledAt>=60_000;
       if(pollBooks) {
         bookPolledAt=Date.now();
-        const device=queue.deviceStatus('desktop');
-        if(device.online&&device.heartbeat_current_session&&
-          device.commands_enabled===true&&device.runtime_integrity==='ok') {
-          try {
-            const inventory=await bookActivityReader();
-            const discovered=await queue.discoverBooks(inventory);
-            if(discovered.queued)console.log(JSON.stringify({
-              event:'rkb_books_discovered',queued:discovered.queued
-            }));
-          } catch(err) {
-            // Discovery failure must not stop known book tasks from progressing.
-            console.error('RKB book discovery',err?.message);
-          }
+        try {
+          const inventory=await bookActivityReader();
+          const discovered=await queue.discoverBooks(inventory);
+          if(discovered.queued)console.log(JSON.stringify({
+            event:'rkb_books_discovered',queued:discovered.queued
+          }));
+        } catch(err) {
+          // Discovery failure must not stop known book tasks from progressing.
+          console.error('RKB book discovery',err?.message);
         }
         for(const book of queue.activeBooks()) {
           try {
