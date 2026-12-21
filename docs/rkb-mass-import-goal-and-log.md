@@ -481,3 +481,31 @@ Net production line budget and live release state will be recorded after the PR 
 - Для восстановления watcher требуется owner-authorized secured credential/token-file rotation через существующий personal_auth_cli, затем согласованное обновление descriptor и Relay private env. Автоматизированная запись сейчас blocked; не делать обходной записи.
 - Только после получения valid bearer и проверки owner GET=200 / foreign-owner GET=403 — обновить Relay environment, дождаться безопасного момента для restart, запустить Relay из main, проверить health + свежие per-book snapshots и дождаться автоматических новых windows. Затем refresh connected MCP tool schema штатным механизмом и проверить первый prompt с названием и packet guidance.
 - Текущий результат: source/PR/test changes merged; Launcher main checked out; active work continues in existing windows; full updated liveness release is not deployed because protected bearer rotation is blocked.
+
+
+## 12.3. Последнее live-readback после 23:56 UTC — 2026-12-22
+
+### Подтверждённое состояние ingestion
+
+- Ingestion 1565e1b5-493c-42fb-bf4a-ba4a2abf5abe: RKB state staged, next_action continue_pages, cursor 146. Это обновление по сравнению с предыдущим cursor 144.
+- Ingestion 151b2b79-f25f-45da-81e1-da08fc02d3ef: RKB state staged, cursor 57, 57 TEXT+SEM-complete. Successor job 860f1068-af81-4da2-a924-93f5baa820f9 доставлен в новый chat 6b29bbe1-26f8-83eb-a6ec-30f8add1c61e. ChatGPT сообщил model_status started; пока нет подтверждённого нового RKB packet. Старый chat 6b29b6b4-92fc-83eb-bace-5f17f6e1e668 закрыт receipt Closed 1 tab(s). Не заменять новое окно раньше, чем будет проверено, что оно перестало работать.
+- Ingestion 0881f6eb-d28b-40b1-8030-b878797d53fc: state needs_review, cursor 109. RKB требует existing accepted_page semantic-correction route с сохранением точного текста и identities; это не terminal и не повод replay-ить принятый текст.
+- Ingestion 245c08e2-375b-4826-9102-c16d967fa481: state staged, cursor 69, warning native_source_context_page_missing. Модель ранее говорила о повторной попытке page70 с исправлением metadata; durable outcome после этого ещё не подтверждён. Не повторять принятую команду и не закрывать текущее окно 6b29b279-0ea8-83eb-aebc-a4cec69f8320 только на основании отсутствия свежего status.
+- Ingestion c03b7fc4-ba24-4b1d-8953-51844cccc017: state staged, cursor 71, последняя страница добавлена в разрешённый поток. Предыдущий processing/wait разрешился без повторной отправки native-команды.
+- Дополнительная отдельная ingestion a528e8fa-1f89-4c7d-b011-b3c6fa862f3b: state staged, cursor 108. Successor chat 6b29b767-a42c-83eb-926a-dbde67a942f0 остаётся живым; latest job status progress, last_completed_page_at 23:54:13 UTC. Это отдельная шестая наблюдаемая задача, не вывод о количестве книг из очереди.
+
+### Вкладки и текущая работа
+
+- Chrome device online, heartbeat_current_session true, commands_enabled true, runtime_integrity ok; installed/active revision всё ещё 3736af94… (старый).
+- Наблюдаемые текущие successor chats: 6b29b322… для 1565…, 6b29bbe1… для 151b…, 6b29b279… для 245c…, 6b29b94a… для c03…, 6b29b767… для a528….
+- Предыдущие вкладки закрывались только после доставки successor и освобождения старого turn. Для 151b имеется точный close receipt Closed 1 tab(s). Не фокусировать и не читать содержимое этих старых вкладок ради диагностики.
+
+### Статус доработок и честная граница запуска
+
+- PR RKB #962 и Launcher #144 merged; локальные test evidence остаются 43/43 для RKB reader и 243/243 для Launcher.
+- Runtime checkout Launcher чистый на main commit c45bee26a7b683846bd3f0c2e4151b3b490dbff9. Running Relay PID 39068 не перезапускался и всё ещё использует старый in-memory код. Значит 8-minute threshold, обязательный title в tool schema, batching prompt guidance и late browser receipt merge пока не активированы в running Relay.
+- RKB reader source был обновлён в active registered release file alias. Существующий service identity launcher-import-watch найден и подтверждён как enabled, owner-scoped и с import_activity scope; descriptor совпадает с credential epoch.
+- В protected Relay secrets.env URL, credential ID и epoch присутствуют, но bearer token пуст/отсутствует. Ограниченный private search не нашёл предыдущий issued-token output file; raw token нельзя восстановить из digest.
+- Штатная credential rotation/атомарное обновление private descriptor+Relay env было заблокировано security boundary до записи. Никаких новых credentials не выпускалось, старый credential не отзывался, private descriptor/secrets.env не менялись. Не обходить блокировку альтернативным write channel.
+- Из-за отсутствующего Relay bearer watcher нельзя считать подключённым, несмотря на отдельные GET 200 в RKB journal. Relay не перезапускать и полную схему не объявлять deployed, пока не будет штатного owner-authorized bearer rotation и проверок assigned-owner GET=200 / foreign-owner GET=403.
+
