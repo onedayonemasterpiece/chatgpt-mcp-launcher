@@ -360,3 +360,40 @@ Chrome на 23:07 UTC online, heartbeat текущий, extension active/install
 - Новые окна после исправления Relay действительно создаются через `action=start` без URL предыдущего чата; четыре разных successor-chat receipts приведены в разделе 9.
 
 Итог: два текущих потока показывают реальное TEXT+SEM движение, три требуют продолжения по точным RKB state/cursor/correction instructions. Гарантия автоматического перезапуска через час пока отсутствует из-за неподключённого RKB activity reader. Массовая приёмка пяти завершённых книг не достигнута.
+
+
+## 11. Дополнительный пример без «Размышления» и следующий пакет доработок — 2026-12-22
+
+### Новый живой пример 6b29b322…
+
+- Новая беседа https://chatgpt.com/c/6b29b322-dc44-83eb-9bd1-68f22f3d88af создана через action=start как successor для прежнего чата 6b29acd0…; Relay job 5f8d488c-e3d8-4567-863a-1f7789ce71f4, book task bf8fcd86-3b76-4eaa-8448-3d59e8f22a7f, ingestion 1565e1b5-493c-42fb-bf4a-ba4a2abf5abe.
+- Chrome receipt: "New chat created via Send button. Reasoning control was not found in this composer." Отправка не блокировалась.
+- На readback Launcher около 23:25 UTC task вырос с 118 до 122 TEXT+SEM-complete pages, semantic_pending_pages=0, курсор 122. Это фактический прогресс при не найденном переключателе; не превращать отсутствие локальной кнопки в hard blocker.
+- Отдельный прямой book_ingest(status) около 23:25:37 UTC возвращал processing/wait, "Exact native command pending apply and durable outcome". Пока этот native command не разрешён, его нельзя дублировать или повторно stage-ить. Счётчик activity reader и book_ingest(status) могут отражать разные границы применения — приоритет у точного native operation outcome.
+- Предыдущий чат 6b29acd0… получил один chatgpt_close_chat job 25564501-c78d-4752-9283-25be5378e189, request ID close-old-1565e1b5-after-replacement-20261222. Job остался queued; подтверждения закрытия пока нет, потому что Chrome device сейчас offline (последний heartbeat 23:19:38 UTC). Не считать вкладку закрытой до status=closed.
+- chatgpt_task_status/chatgpt_list_chats использовать без chatgpt_read_reply, пока владелец наблюдает браузер: read fallback ранее сам фокусировал старую вкладку.
+
+### Live reader — почему автоматический watchdog пока не работает
+
+- Relay alias relay — systemd user unit chatgpt-launcher.service, PID 39068, активен; фактический WorkingDirectory=/home/dev/projects/launcher-auto-resume-main-wt, entrypoint /home/dev/projects/launcher-auto-resume-main-wt/relay/server.mjs, HEAD 3736af94de408576363116ad04cf302487076021.
+- Safe service config повторно подтвердил, что LAUNCHER_RKB_ACTIVITY_URL, LAUNCHER_RKB_SERVICE_CREDENTIAL_ID, LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH равны null. Значит bookActivityReaderFromEnv() остаётся null; минутный tick физически не получает owner-scoped RKB snapshots.
+- RKB inventory уже зарегистрировал import_activity_reader, import_activity_descriptor, mcp_service_env; документ docs/operations/import-activity-launcher.md подтверждает штатный loopback GET и scope import_activity для существующего owner UUID. Это не требует нового сервиса, БД, таймера или OAuth impersonation.
+- В launcher inventory доступен service alias relay и host file alias только relay_release_override; отдельный зарегистрированный безопасный writer для /home/dev/.config/chatgpt-launcher/secrets.env пока не обнаружен. До нахождения штатного защищённого способа обновить именно этот private env нельзя выдавать конфигурацию reader за установленную. Не помещать токен/owner UUID в GitHub, prompt, логи или общую рабочую директорию.
+- После разрешённого подключения использовать existing owner-scoped read-only service identity launcher-import-watch, loopback endpoint http://127.0.0.1:8000, и проверить assigned-owner GET=200 / foreign-owner GET=403. Не раскрывать token.
+
+### Решения владельца для следующих изменений
+
+1. **Silence threshold:** владелец согласовал 7–10 минут без реального TEXT+SEM прироста; выбранная рабочая точка — **8 минут**. Оставить существующий минутный tick; не добавлять второй scheduler. Источник прогресса — completed_pages вместе с last_completed_page_at; status polls / model messages / TEXT-only acceptance не считаются приростом. Перед replacement удостовериться, что прежний ход уже не выполняется; не открывать параллельный дубль.
+2. **Readable book title:** название книги обязательно должно быть непосредственно в prompt каждого нового окна, рядом с ingestion_id. Проверить end-to-end передачу title от первого chatgpt_start и сохранение в successor/auto-resume prompts; не выводить название из UUID и не заменять его техническим ID.
+3. **Batching:** явно рекомендовать модели забирать и обрабатывать coherent packet до **4 страниц** одним book_pages(batch_size=4) / одним bounded stage packet, когда страницы и семантика позволяют. Это рекомендация, не принудительный лимит: модель сама выбирает 1–4 страницы, уменьшает пакет для сложной вёрстки, таблиц, иллюстраций, сносок или большого объёма фактов, и не сжимает/не пропускает исходный текст ради размера пакета. Следовать реальному ответу renderer: запрос четырёх страниц не гарантирует, что он вернёт четыре.
+4. **Browser tabs:** использовать уже существующий closeRetiredBookChats() и chatgpt_close_chat, не строить второй cleanup механизм. Предыдущую вкладку закрывать только после того, как successor-chat действительно доставлен и прежний ход закончен; browser-side guard не закрывает вкладку, пока ChatGPT отвечает. Проверять конечный closed receipt; pending/blocked не считать успехом.
+5. **Reasoning:** когда управление уровнем доступно в интерфейсе, включить и сохранить фактический browser receipt; если UI/тариф не показывает этот контрол — продолжать отправку и оценивать работу по RKB progress. Не превращать конкретную надпись «Размышление» в обязательный gate.
+
+### Кодовые исходные точки (clean deployed checkout)
+
+- Использовать чистый checkout /home/dev/projects/launcher-auto-resume-main-wt на 3736af94…; remote origin/main на момент readback совпадал с этим SHA.
+- Не трогать грязный checkout /home/dev/projects/chatgpt-mcp-launcher (branch chatgpt/fix-fresh-new-chat-tab-20261212, HEAD 6643a530…, есть unstaged и untracked работы владельца/других задач).
+- relay/queue.mjs: BOOK_SILENCE_MS=20*60_000 в данный момент используется также для recent-operation window, throttle повторного replacement и bookPower().window_minutes; изменение должно оставаться единым.
+- bookPrompt() уже включает selector.title, только если тот передан; при отсутствии title prompt сейчас показывает один ingestion_id. Поэтому требуется проверить/исправить источник title при создании durable task, а не лишь переименовать форматирование.
+- closeRetiredBookChats() уже существует; relay/server.mjs вызывает его после polls. Сохранить его guard: не закрывать predecessor до подтверждённой доставки successor.
+- На этом checkpoint никаких source edits, commits, merge, service restart или token issuance ещё не было. Реальные ограничения на данный момент — reader config отсутствует, Chrome offline, прямой RKB processing/wait native command pending.
