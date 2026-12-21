@@ -167,7 +167,7 @@ export function bookActivityReaderFromEnv() {
       'X-RKB-Service':'launcher-import-watch',
       'X-RKB-Service-Credential':credential,
       'X-RKB-Service-Epoch':epoch
-    },signal:AbortSignal.timeout(3_000)});
+    },signal:AbortSignal.timeout(30_000)});
     if(!response.ok)throw Error('RKB activity HTTP '+response.status);
     const result=await response.json();
     if(ingestionId===undefined&&(!result||!Array.isArray(result.books)))

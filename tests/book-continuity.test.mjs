@@ -690,10 +690,12 @@ test('loopback RKB GET supports per-book snapshots and discovery inventory with 
   const remote=createServer((req,res)=>{
     received.push({url:req.url,method:req.method,headers:req.headers});
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify(req.url==='/internal/import/activity'
+    const respond=()=>res.end(JSON.stringify(req.url==='/internal/import/activity'
       ? {books:[]}
       : {state:'staged',next_action:'continue_pages',
         last_operation_at:'2026-10-30T06:00:00Z',accepted_pages:14,completed_pages:14,next_cursor:'40'}));
+    if(req.url==='/internal/import/activity')setTimeout(respond,3_500);
+    else respond();
   });
   await new Promise(resolve=>remote.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>remote.close(resolve)));
