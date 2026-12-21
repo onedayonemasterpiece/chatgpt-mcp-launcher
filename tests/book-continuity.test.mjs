@@ -1363,7 +1363,10 @@ test('the default reader schedule is eight hours on and one full hour off',async
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
   const next=await f.q.claim('desktop');
   assert.equal(next?.book_task_id,first.job_id,'the reader continues inside the eight-hour window');
-  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
+  assert.equal(next.action,'start','the next reader turn always uses a fresh chat');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,CHAT);
+  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:NEXT});
   await f.q.modelReport({job_id:next.id,status:'started'});
   f.advance(4*60*60_000);
   await f.q.modelReport({job_id:next.id,status:'done'});
@@ -1385,7 +1388,8 @@ test('the default reader schedule is eight hours on and one full hour off',async
   assert.equal(await f.q.claim('desktop'),null,'TEXT-only acceptance does not release the reader for a new turn');
   await snapshot(5);await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next?.action,'continue','the turn resumes only after a new TEXT+SEM-complete page');
+  assert.equal(next?.action,'start','the turn resumes in a fresh chat only after a new TEXT+SEM-complete page');
+  assert.equal(next.chat_url,null);
   assert.equal(f.q.status(first.job_id).book_task.total_pages,10);
   assert.equal(f.q.status(first.job_id).book_task.semantic_pending_pages,0);
 });
