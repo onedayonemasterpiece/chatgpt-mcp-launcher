@@ -397,3 +397,40 @@ Chrome на 23:07 UTC online, heartbeat текущий, extension active/install
 - bookPrompt() уже включает selector.title, только если тот передан; при отсутствии title prompt сейчас показывает один ingestion_id. Поэтому требуется проверить/исправить источник title при создании durable task, а не лишь переименовать форматирование.
 - closeRetiredBookChats() уже существует; relay/server.mjs вызывает его после polls. Сохранить его guard: не закрывать predecessor до подтверждённой доставки successor.
 - На этом checkpoint никаких source edits, commits, merge, service restart или token issuance ещё не было. Реальные ограничения на данный момент — reader config отсутствует, Chrome offline, прямой RKB processing/wait native command pending.
+
+
+## 12. Реализация ливнеса, title и batching — 2026-12-22
+
+### Проверки перед фиксацией
+
+- Чистый runtime checkout Launcher /home/dev/projects/launcher-auto-resume-main-wt, branch chatgpt/book-liveness-label-batching-20261222, base 3736af94de408576363116ad04cf302487076021. Ветка содержит изменения только в relay/queue.mjs, relay/server.mjs и трёх связанных test-файлах.
+- Полный Launcher npm test: **243 passed, 0 failed** (243 tests total).
+- RKB pytest -q tests/test_import_activity_reader.py: **43 passed**.
+- RKB checkout /home/dev/projects/regional-knowledge-base, branch chatgpt/rkb-title-in-import-activity-20261222, base 955035680ddd2e48e6548714b2d27e6a04cc789d. В нём есть чужие/параллельные незакоммиченные файлы docs/mass-ingestion-readiness.md, src/regional_knowledge/kaggle_importer.py и множество untracked QA-файлов; не трогать их. В текущую работу относятся только src/regional_knowledge/import_activity_reader.py, tests/test_import_activity_reader.py, docs/operations/import-activity-launcher.md. На commit можно ставить только эти три exact paths.
+
+### Реальные изменения Launcher (пока worktree, не release)
+
+1. BOOK_SILENCE_MS снижен с 20 до **8 минут**; существующий tick остаётся минутным. Отдельный timer/scheduler не добавлен. BOOK_SAFETY_RETRY_MS сохраняет прежние 20 минут для single explicit client safety refusal, чтобы новый общий порог не укорачивал платформенный refusal retry.
+2. #bookSilent() больше не использует частые last_operation_at / recent_operation_count status polls как доказательство работы. Для реального прогресса используется TEXT+SEM completion timestamp; processing/wait всё ещё не перезапускается. Для долго читающего хода берётся свежий model_last_report_at перед model_started_at, чтобы не прервать продолжающийся анализ сразу после 8 минут.
+3. Каждый selector теперь требует непустой title; bookPrompt() и public book task показывают название. Owner inventory без title не создаёт нечитабельную задачу.
+4. Footer рекомендует book_pages(batch_size=4) и согласованный bounded packet до четырёх страниц, только когда качество обзора позволяет; для сложных/плотных страниц рекомендуется 1–2. Ничего не сокращать и не стадировать неосмотренное; renderer может вернуть меньше.
+5. Одноимённый late Chrome delivery report в статусе sent теперь дополняет message, page_state, dom_probe и chat receipt вместо раннего return. Это сохраняет фактический browser/reasoning receipt, пришедший после chatgpt_report(started), без блокировки отправки при отсутствии UI-кнопки.
+6. Existing closeRetiredBookChats() / close-chat guard остаётся единственным механизмом уборки старых book tabs.
+
+### Изменения RKB activity reader (пока worktree, не release)
+
+- Существующий owner-scoped read-only snapshot теперь возвращает title, прочитанный из уже сохранённого rkb_source_intake_control.metadata_json. Ни source text, ни page content, ни чужие IDs/credentials не раскрываются; существующая фильтрация person_id остаётся до чтения native state.
+- Single-ingestion и inventory shape покрыты тестами; foreign-owner inventory fixture сохранён для проверки owner scope.
+- Точная private installation identity всё ещё не выпущена, RKB_IMPORT_ACTIVITY_CONFIG не установлен; не называть reader подключённым до live HTTP проверки и assigned-owner GET=200 / foreign-owner GET=403.
+
+### Self-check simplicity для этого change
+
+| added element | concrete failure it handles (observed) | existing mechanism checked and why it was not enough | kept / deleted |
+|---|---|---|---|
+| 8-minute BOOK_SILENCE_MS | Owner observed long idle gaps; current value was 20m and status polls were mistaken for activity | Existing minute tick is sufficient; only the silence constant and source-of-progress predicate change | kept; no timer added |
+| BOOK_SAFETY_RETRY_MS=20m | Lowering silence threshold would also shorten the existing explicit safety-refusal retry | Existing shared constant had two distinct semantics; split keeps refusal retry unchanged | kept |
+| required book title | Owner cannot identify a book by ingestion UUID; existing optional title was absent from inventory payload | Existing metadata_json already stores title, but reader omitted it | kept as existing data only; no new DB field |
+| packet recommendation in prompt | Real windows sometimes process a single page despite up to four supported pages | Existing book_pages already accepts 1–4; this is prompt guidance, not a new batching engine | kept |
+| late Chrome receipt merge | chatgpt_report(started) recorded sent first; later Chrome same-status report was dropped, losing the reasoning UI receipt | Existing same-status branch returned before persisting message/page evidence | kept, no new receipt store |
+
+Net production line budget and live release state will be recorded after the PR diffs are finalized. At this checkpoint, both source branches are tested but **not yet committed, merged, or deployed**; RKB service identity/config remains the liveness blocker for automatic per-book polling.
