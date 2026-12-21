@@ -339,8 +339,8 @@ test('status-only activity is not import progress; accepted pages resume a compl
     last_operation_at:new Date(f.now()).toISOString(),accepted_pages:15,next_cursor:'41'});
   await restored.tick();
   const next=await restored.claim('desktop');
-  assert.equal(next?.action,'continue','a newly accepted page permits ordinary immediate continuation');
-  assert.equal(next.chat_url,CHAT);
+  assert.equal(next?.action,'start','a newly accepted page resumes in a fresh chat');
+  assert.equal(next.chat_url,null);
 });
 
 test('book title survives queue persistence and appears first in reader prompt and Slack notice; untitled stays unchanged',async t=>{
@@ -365,7 +365,7 @@ test('book title survives queue persistence and appears first in reader prompt a
   assert.ok(bookNoticeText(legacy.q.pendingBookNotices()[0]).includes(`; ingestion_id=${ING2}; book=1/1;`));
 });
 
-test('30-minute active reading creates no browser probes or short tasks; real turn completion continues same chat',async t=>{
+test('30-minute active reading creates no browser probes; a completed turn starts a fresh chat',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   const initial=await f.deliver(first);
@@ -383,8 +383,8 @@ test('30-minute active reading creates no browser probes or short tasks; real tu
   await f.q.modelReport({job_id:first.job_id,status:'done',summary:'End of a real working turn'});
   await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next.action,'continue');
-  assert.equal(next.chat_url,CHAT);
+  assert.equal(next.action,'start');
+  assert.equal(next.chat_url,null);
   assert.match(next.own_text,/book_ingest\(status\)/);
   assert.equal(next.slack_thread_url,null,'no per-turn Slack messages');
   assert.equal(f.q.status(first.job_id).book_task.state,'active');
@@ -423,7 +423,7 @@ test('20 minutes only with staged/continue_pages and RKB last_operation_at: one 
   assert.equal(recovered.status(first.job_id).book_task.current_job_id,replacement.id);
 });
 
-test('finished turn waits for RKB readiness and then continues same chat even after a cold interval',async t=>{
+test('finished turn waits for RKB readiness and then starts a fresh chat after a cold interval',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   await f.deliver(first);
@@ -442,8 +442,8 @@ test('finished turn waits for RKB readiness and then continues same chat even af
   await f.activity(first,'staged',oldOperation);
   await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next.action,'continue','known completed turn is not a silent/dead window');
-  assert.equal(next.chat_url,CHAT);
+  assert.equal(next.action,'start','known completed turn resumes in a fresh chat');
+  assert.equal(next.chat_url,null);
   assert.equal(f.q.status(first.job_id).book_task.state,'active');
 });
 
@@ -597,48 +597,78 @@ test('retry of an unsent silent-book handoff keeps book ownership and automatic 
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);
   await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next.action,'continue');
-  assert.equal(next.chat_url,NEXT);
+  assert.equal(next.action,'start');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,NEXT);
   assert.equal(next.book_task_id,first.job_id);
   await assert.rejects(f.q.retry(handoff.id,'different-obsolete-retry'),/current book turn/);
 });
 
-test('book progress keeps its chat after 90 minutes; empty turns wait for existing silence recovery',async t=>{
+test('completed book turns always start a fresh chat; empty turns wait for silence recovery',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   await f.deliver(first);
-  await f.activity(first,'staged',new Date(f.now()).toISOString(),13);
-  f.advance(100*60_000);
-  await f.activity(first);
-  await f.q.modelReport({job_id:first.job_id,status:'done'});
-  await f.q.tick();
-  let next=await f.q.claim('desktop');
-  for(let turn=0;turn<7;turn++) {
-    assert.equal(next.action,'continue');
-    assert.equal(next.chat_url,CHAT);
-    await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
-    f.advance(1);
-    await f.activity(first,'staged',new Date(f.now()).toISOString(),15+turn);
-    await f.q.modelReport({job_id:next.id,status:'done'});
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),14,14);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  let current={id:first.job_id};
+  let currentChat=CHAT;
+  let completed=14;
+  for(let turn=0;turn<3;turn++) {
+    f.advance(60_000);
+    await f.q.modelReport({job_id:current.id,status:'done'});
+    await f.activity(first,'staged',new Date(f.now()).toISOString(),completed+1,completed+1);
     await f.q.tick();
-    next=await f.q.claim('desktop');
+    const next=await f.q.claim('desktop');
+    assert.equal(next?.action,'start','each completed reader turn gets a new ChatGPT chat');
+    assert.equal(next.chat_url,null);
+    assert.equal(next.previous_chat_url,currentChat);
+    assert.equal(next.book_task_id,first.job_id);
+    const nextChat='https://chatgpt.com/c/reader-'+turn;
+    await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:nextChat});
+    await f.q.modelReport({job_id:next.id,status:'started'});
+    current=next;
+    currentChat=nextChat;
+    completed++;
   }
-  assert.equal(next.action,'continue');
-  assert.equal(next.chat_url,CHAT);
-  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
   const lastOperation=new Date(f.now()).toISOString();
   f.advance(2*60_000);
-  await f.activity(first,'staged',lastOperation,21); // Fresh status, no new operation.
-  await f.q.modelReport({job_id:next.id,status:'done'});
+  await f.q.modelReport({job_id:current.id,status:'done'});
+  await f.activity(first,'staged',lastOperation,completed,completed);
   await f.q.tick();
   assert.equal(await f.q.claim('desktop'),null,'no immediate empty continuation loop');
   f.advance(19*60_000);
-  await f.activity(first,'staged',lastOperation,21);
+  await f.activity(first,'staged',lastOperation,completed,completed);
   await f.q.tick();
   const replacement=await f.q.claim('desktop');
   assert.equal(replacement.action,'start');
   assert.equal(replacement.handoff_reason,'book_silent');
-  assert.equal(replacement.previous_chat_url,CHAT);
+  assert.equal(replacement.previous_chat_url,currentChat);
+});
+test('queued legacy book continuations are claimed as fresh-chat starts',async t=>{
+  const f=await fixture(t);
+  const first=await f.start();
+  await f.deliver(first);
+  const state=JSON.parse(await readFile(f.file,'utf8'));
+  const original=state.jobs.find(job=>job.id===first.job_id);
+  const legacyId='33333333-3333-4333-8333-333333333333';
+  state.jobs.push({...original,id:legacyId,action:'continue',status:'queued',
+    request_id:'legacy-queued-book-continue',chat_url:CHAT,result_chat_url:null,
+    delivery_action:undefined,previous_chat_url:undefined,handoff_prefix:undefined,handoff_reason:undefined,
+    model_status:undefined,model_started_at:undefined,model_last_report_at:undefined,model_finished_at:undefined,
+    reported_at:undefined,claimed_at:undefined,book_completed_pages_at_creation:14,
+    created_at:new Date(f.now()).toISOString()});
+  state.book_tasks[0].job_id=legacyId;
+  await writeFile(f.file,JSON.stringify(state));
+  const recovered=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});
+  await recovered.initialize();
+  const next=await recovered.claim('desktop');
+  assert.equal(next.id,legacyId);
+  assert.equal(next.action,'start');
+  assert.equal(next.delivery_action,'start');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,CHAT);
+  assert.match(next.own_text,new RegExp(ING1));
+  assert.equal(recovered.status(legacyId).status,'claimed');
 });
 
 test('one ingestion belongs to at most one live list, including its future books',async t=>{
@@ -838,7 +868,7 @@ test('cached-schema repeated safety refusal stops a sent successor, including af
     await f.q.modelReport({job_id:reader.id,status:'done'});
     await f.q.tick();
     const successorId=f.q.status(first.job_id).book_task.current_job_id;
-    const sent=await f.deliver({job_id:successorId});
+    const sent=await f.deliver({job_id:successorId},NEXT);
     await f.q.modelReport({job_id:sent.id,status:'started'});
     const refusal='failure_kind=client_safety_rejection. Script error: OpenAI client blocked book_ingest(status).';
     let q=f.q;
@@ -860,8 +890,8 @@ test('cached-schema repeated safety refusal stops a sent successor, including af
     const stop=await q.claim('desktop');
     assert.equal(stop?.action,'book_stop','sent successor needs the existing exact Stop');
     assert.equal(stop.after_job_id,sent.id);
-    assert.equal(stop.chat_url,THIRD);
-    await q.report('desktop',{job_id:stop.id,status:'stopped',chat_url:THIRD});
+    assert.equal(stop.chat_url,NEXT);
+    await q.report('desktop',{job_id:stop.id,status:'stopped',chat_url:NEXT});
     const prior=JSON.parse(await readFile(f.file,'utf8')).jobs
       .filter(j=>j.book_task_id===first.job_id&&['start','continue'].includes(j.action)).length;
     f.advance(25*60_000);
@@ -911,7 +941,7 @@ test('repeated explicit client safety rejection stops only this book after queue
   await f.q.modelReport({job_id:other.job_id,status:'done',summary:'Normal turn completion'});
   await f.q.tick();
   const otherNext=await f.q.claim('desktop');
-  assert.equal(otherNext.action,'continue','unrelated book keeps reading');
+  assert.equal(otherNext.action,'start','unrelated book also resumes in a fresh chat');
   assert.equal(otherNext.book_task_id,other.job_id);
   await f.q.report('desktop',{job_id:otherNext.id,status:'sent',chat_url:NEXT});
   const initialJobs=JSON.parse(await readFile(f.file,'utf8')).jobs
@@ -952,7 +982,7 @@ test('generic model blocked/done are only turn outcomes; narrow failure_kind is 
   await f.q.modelReport({job_id:first.job_id,status:'done',summary:'Finished turn'});
   await f.q.tick();
   const continued=await f.q.claim('desktop');
-  assert.equal(continued.action,'continue','generic done remains a turn completion');
+  assert.equal(continued.action,'start','book done still resumes the ingestion in a fresh chat');
   assert.equal(f.q.status(first.job_id).book_task.state,'active');
   assert.equal(f.q.pendingBookNotices().length,0);
 });
@@ -1139,7 +1169,8 @@ test('assigned book rest survives restart and resumes without changing jobs, pro
     last_operation_at:new Date(f.now()).toISOString(),accepted_pages:15,next_cursor:'41'});
   await restored.tick();
   const next=await restored.claim('desktop');
-  assert.equal(next.book_task_id,first.job_id);assert.equal(next.action,'continue');
+  assert.equal(next.book_task_id,first.job_id);assert.equal(next.action,'start');
+  assert.equal(next.chat_url,null);
 });
 
 
@@ -1174,7 +1205,7 @@ test('a settled book poll observes exact completion before the silence handoff',
   assert.equal(await f.q.claim('desktop'),null,'completion still requires a fresh RKB activity snapshot');
   f.advance(60_000);await f.activity(first,'staged',last,15);
   await f.q.tick();const next=await f.q.claim('desktop');
-  assert.equal(next?.action,'continue');assert.equal(next.chat_url,CHAT);
+  assert.equal(next?.action,'start');assert.equal(next.chat_url,null);
   assert.equal(next.book_task_id,first.job_id);assert.equal(next.book_index,0);
   assert.equal(f.q.status(first.job_id).model_status,'started','DOM proof does not fabricate a model callback');
   assert.ok(f.q.status(first.job_id).page_completed_at);
@@ -1216,8 +1247,9 @@ test('a single refusal is retried once; progress after the retry keeps the book 
   await f.q.modelReport({job_id:retry.id,status:'done',summary:'Read on'});
   await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next?.action,'continue','the retried book continues in its new chat');
-  assert.equal(next.chat_url,THIRD);
+  assert.equal(next?.action,'start','the completed retry also moves to a fresh chat');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,THIRD);
   assert.equal(next.book_index,0);
   assert.equal(f.q.pendingBookNotices().length,0);
 });
@@ -1242,20 +1274,23 @@ test('rollout capacity rejects an accidental return to six windows',()=>{
 });
 
 
-for(const mode of ['pre_send','unknown','foreign_draft','model_started'])test(`book continuation ${mode} keeps exact delivery fences`,async t=>{
+for(const mode of ['pre_send','unknown','model_started'])test(`book fresh-chat delivery ${mode} keeps exact delivery fences`,async t=>{
   const f=await fixture(t,{bookConcurrency:1});const first=await f.start();
   await f.deliver(first);await f.activity(first);await f.q.modelReport({job_id:first.job_id,status:'done'});
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
-  const next=await f.q.claim('desktop');assert.equal(next.action,'continue');
-  await f.q.report('desktop',{job_id:next.id,status:mode==='unknown'?'needs_review':'blocked',
-    message:'Composer contents changed before submission; draft left for manual review',
-    page_state:{url_kind:'conversation',composer:'present',composer_text:mode==='foreign_draft'?'other_draft':'our_prompt',answering:false,user_messages:0,assistant_messages:0}});
+  const next=await f.q.claim('desktop');
+  assert.equal(next.action,'start');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,CHAT);
+  await f.q.report('desktop',{job_id:next.id,status:mode==='unknown'||mode==='pre_send'?'needs_review':'blocked',
+    message:mode==='pre_send'?'Composer contents changed before submission; draft left for manual review':'Browser delivery outcome unavailable',
+    page_state:{url_kind:'home',composer:'present',composer_text:mode==='pre_send'?'our_prompt':'empty',answering:false,user_messages:0,assistant_messages:0}});
   if(mode==='model_started')await f.q.modelReport({job_id:next.id,status:'started'});
   f.advance(60_000);await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
   const replacement=await f.q.claim('desktop');
   if(mode!=='pre_send'){assert.equal(replacement,null);return;}
   assert.equal(replacement.book_task_id,first.job_id);assert.equal(replacement.book_index,0);
-  assert.equal(replacement.delivery_action,'start');assert.equal(replacement.chat_url,null);
+  assert.equal(replacement.action,'start');assert.equal(replacement.chat_url,null);
   assert.equal(f.q.status(next.id).status,'blocked','do not invent successful submission');
 });
 
@@ -1275,7 +1310,7 @@ test('a fully idle maximum rest is already served before a delayed scheduler obs
     await restored.tick();
     const next=await restored.claim('desktop');
     assert.equal(next?.book_task_id,first.job_id,'full off time must not schedule a second rest');
-    assert.ok(['start','continue'].includes(next?.action),'normal existing continuation or fresh-chat handoff');
+    assert.equal(next?.action,'start','book tasks always dispatch into a fresh chat');
   });
 });
 
@@ -1328,7 +1363,10 @@ test('the default reader schedule is eight hours on and one full hour off',async
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
   const next=await f.q.claim('desktop');
   assert.equal(next?.book_task_id,first.job_id,'the reader continues inside the eight-hour window');
-  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
+  assert.equal(next.action,'start','the next reader turn always uses a fresh chat');
+  assert.equal(next.chat_url,null);
+  assert.equal(next.previous_chat_url,CHAT);
+  await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:NEXT});
   await f.q.modelReport({job_id:next.id,status:'started'});
   f.advance(4*60*60_000);
   await f.q.modelReport({job_id:next.id,status:'done'});
@@ -1350,7 +1388,8 @@ test('the default reader schedule is eight hours on and one full hour off',async
   assert.equal(await f.q.claim('desktop'),null,'TEXT-only acceptance does not release the reader for a new turn');
   await snapshot(5);await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next?.action,'continue','the turn resumes only after a new TEXT+SEM-complete page');
+  assert.equal(next?.action,'start','the turn resumes in a fresh chat only after a new TEXT+SEM-complete page');
+  assert.equal(next.chat_url,null);
   assert.equal(f.q.status(first.job_id).book_task.total_pages,10);
   assert.equal(f.q.status(first.job_id).book_task.semantic_pending_pages,0);
 });
