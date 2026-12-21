@@ -142,3 +142,30 @@
 5. Только после устойчивой приёмки пяти книг рассматривать десять.
 
 Каждая следующая работа обязана дописывать сюда: что было изменено, точный commit/PR, что проверено в тестах, что проверено на живом Relay/Chrome/RKB и что осталось неподтверждённым. Не переписывать историю задним числом и не заменять фактические receipts словами «готово» или «работает».
+
+
+## 8. Диагностика живого запуска 2026-12-22
+
+### Проверка перед запуском
+
+- Chrome Launcher: online; `heartbeat_current_session=true`, `commands_enabled=true`, `runtime_integrity=ok`; активный и установленный revision — `b6b51b51432eec8e97f5a75dd7b65c87463f656b`; версия `0.3.18`.
+- Relay service и tunnel service на хосте активны. Loopback `GET http://127.0.0.1:8177/health` ответил HTTP 200.
+- Health snapshot: `target_books=5`, `productive_books=1`, `queued=8`. `queued` — browser jobs, не книги; настроенная ёмкость не означает, что пять книжных задач зарегистрированы.
+- В Launcher видна одна конкретная активная durable book task: `94526144-c93f-4cb5-bf2f-4e68c188617c`, ingestion `e58451fe-893f-49ad-9e18-080a9339c700`; состояние `processing/wait`, 34 TEXT accepted, 32 TEXT+SEM completed, 2 SEM pending. Её текущий job `778b31ea-35a4-44cc-a734-9156fecbdf93` остаётся `sent/execution=unconfirmed`, а не завершённой книгой.
+- Шесть перечисленных выше RKB ingestion повторно вернули `processing/wait — Target warming; resume book_ingest(status)`. Это RKB records, не шесть Launcher book_tasks.
+
+### Почему запуск не состоялся
+
+GitHub main `relay/server.mjs` действительно объявляет у `chatgpt_start` поле `book` с `books[]` и `continuation_prompt`; `relay/queue.mjs` принимает это поле и создаёт отдельную durable `book_task`, защищая от дубликатов активного ingestion.
+
+Но подключённая в текущем ChatGPT-соединении клиентская схема `chatgpt_start` содержит только `prompt`, `effort`, `slack_thread_url`, `device_id`, `request_id`. Поля `book` там нет. Фактическая попытка передать один существующий ingestion (`245c08e2-375b-4826-9102-c16d967fa481`) отклонена клиентским валидатором до вызова Relay: `Additional properties are not allowed ('book' was unexpected)`. Следовательно, эта попытка не создала ни job, ни чат, ни дубликат импорта.
+
+Также в текущем подключённом списке инструментов нет `chatgpt_refresh_plugin_tools`, хотя README описывает его как штатный способ обновить инструменты после изменения MCP tool schema. Browser-control из этой беседы не имеет доступа к исходному браузерному контексту владельца (`Browser access requires the originating browser context`). Поэтому обновить инструменты через UI из этой сессии не удалось.
+
+### Результат и следующий обязательный шаг
+
+**Ни одна новая книжная задача не запущена; пять параллельных импортов не работают и не подтверждены.** Не заменять их пятью обычными чатами: без поля `book` это не создаст независимые durable `book_task` и не включит автоматический book driver.
+
+Нужно обновить инструменты приложения Launcher в ChatGPT через его настройки (**«Обновить инструменты» / “Refresh tools”**), затем проверить, что схема `chatgpt_start` действительно содержит `book` и доступен `chatgpt_refresh_plugin_tools`. После обновления запустить пять отдельных `chatgpt_start(book=...)` — один ID на задачу, исключив уже зарегистрированный `e58451fe-893f-49ad-9e18-080a9339c700`. Затем обязательно проверить durable queue readback, фактическое создание новых окон и TEXT+SEM-прогресс. Само создание пяти задач не является приёмкой: каждая должна дойти до RKB `finalized/done`.
+
+Пока инструментальная схема не обновлена, этот блокер не устранять обходом через обычные чаты, ручную передачу RKB-команд или создание новых ingestion.
