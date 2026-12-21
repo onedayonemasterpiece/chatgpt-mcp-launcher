@@ -145,10 +145,11 @@ async function fixture(t,{random=Math.random,bookConcurrency=4,bookWorkMs}={}) {
     await q.report('desktop',{job_id:claimed.id,status:'sent',chat_url:url});
     return claimed;
   };
-  const activity=async(job,state='staged',last_operation_at=new Date(time).toISOString(),accepted_pages=14)=>{
+  const activity=async(job,state='staged',last_operation_at=new Date(time).toISOString(),accepted_pages=14,completed_pages=accepted_pages)=>{
     const next_action={staged:'continue_pages',processing:'wait',finalized:'done',failed:'blocker'}[state];
     return q.bookActivity({book_task_id:job.job_id||job.id,state,next_action,last_operation_at,
-      accepted_pages,next_cursor:'40'});
+      total_pages:accepted_pages,accepted_pages,completed_pages,
+      semantic_pending_pages:Math.max(0,accepted_pages-completed_pages),next_cursor:'40'});
   };
   return {q,file,now,start,deliver,activity,advance(ms){time+=ms;}};
 }
@@ -684,13 +685,15 @@ test('RKB failed/blocker completes a one-book list with error; processing/wait n
   assert.equal(f.q.pendingBookNotices()[0].kind,'book_failure');
 });
 
-test('loopback RKB GET sends dedicated principal, credential UUID and epoch; exact contract',async t=>{
+test('loopback RKB GET supports per-book snapshots and discovery inventory with one dedicated principal',async t=>{
   const received=[];
   const remote=createServer((req,res)=>{
     received.push({url:req.url,method:req.method,headers:req.headers});
     res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify({state:'staged',next_action:'continue_pages',
-      last_operation_at:'2026-10-30T06:00:00Z',accepted_pages:14,next_cursor:'40'}));
+    res.end(JSON.stringify(req.url==='/internal/import/activity'
+      ? {books:[]}
+      : {state:'staged',next_action:'continue_pages',
+        last_operation_at:'2026-10-30T06:00:00Z',accepted_pages:14,completed_pages:14,next_cursor:'40'}));
   });
   await new Promise(resolve=>remote.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>remote.close(resolve)));
@@ -712,6 +715,12 @@ test('loopback RKB GET sends dedicated principal, credential UUID and epoch; exa
   assert.equal(received[0].headers['x-rkb-service-credential'],ING1);
   assert.equal(received[0].headers['x-rkb-service-epoch'],'1');
   assert.equal(received[0].headers.authorization,'Bearer '+process.env.LAUNCHER_RKB_ACTIVITY_TOKEN);
+  const inventory=await reader();
+  assert.deepEqual(inventory,{books:[]});
+  assert.equal(received.length,2);
+  assert.equal(received[1].url,'/internal/import/activity',
+    'discovery uses the same protected endpoint without an ingestion_id');
+  assert.equal(received[1].headers.authorization,'Bearer '+process.env.LAUNCHER_RKB_ACTIVITY_TOKEN);
   process.env.LAUNCHER_RKB_ACTIVITY_URL='http://public.example/internal/import/activity';
   assert.throws(()=>bookActivityReaderFromEnv(),/loopback/);
 });
@@ -724,6 +733,7 @@ test('existing relay timer invokes injected RKB test double only for active inge
     file:join(dir,'state.json'),mcpToken:'mcp-'.repeat(9),devices:{desktop:DEVICE},
     tickMs:15,deliveryMs:100_000,bookNotifier:null,
     bookActivityReader:async ingestion_id=>{
+      if(ingestion_id===undefined)return {books:[]};
       calls.push(ingestion_id);
       return {state:'staged',next_action:'continue_pages',
         last_operation_at:new Date().toISOString(),accepted_pages:2,next_cursor:'5'};
@@ -745,6 +755,7 @@ test('existing relay poll discovers finalization within a minute without a model
   const {queue,server}=await makeRelay({file:join(dir,'state.json'),mcpToken:'mcp-'.repeat(9),
     devices:{desktop:DEVICE},tickMs:15,deliveryMs:100_000,bookNotifier:null,
     bookActivityReader:async ingestion_id=>{
+      if(ingestion_id===undefined)return {books:[]};
       calls++;
       return {state:finalized&&ingestion_id===ING1?'finalized':'staged',
         next_action:finalized&&ingestion_id===ING1?'done':'continue_pages',
@@ -775,7 +786,8 @@ test('a completed book report refreshes stale activity before another continuati
   const mcpToken='mcp-'.repeat(9);
   const {queue,server}=await makeRelay({file:join(dir,'state.json'),mcpToken,
     devices:{desktop:DEVICE},queueOptions:{now:()=>now},tickMs:15,deliveryMs:100_000,
-    bookNotifier:null,bookActivityReader:async()=>{
+    bookNotifier:null,bookActivityReader:async ingestion_id=>{
+      if(ingestion_id===undefined)return {books:[]};
       calls++;
       return {state:finalized?'finalized':'staged',next_action:finalized?'done':'continue_pages',
         last_operation_at:new Date(now).toISOString(),accepted_pages:475,next_cursor:finalized?null:'478'};
@@ -963,8 +975,58 @@ test('late client safety report from prior book cannot stop already advanced ing
   assert.equal(newBook.book_index,1);
 });
 
-
-
+test('existing relay tick discovers only hour-idle staged books and persists one task per ingestion',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-auto-discovery-'));
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const inventoryCalls=[],bookCalls=[];
+  const old=minutes=>new Date(now-minutes*60_000).toISOString();
+  const inventory={books:[
+    {ingestion_id:ING3,state:'staged',next_action:'continue_pages',last_operation_at:old(61),
+      accepted_pages:18,completed_pages:18,next_cursor:'19'},
+    {ingestion_id:ING2,state:'staged',next_action:'continue_pages',last_operation_at:old(180),
+      accepted_pages:50,completed_pages:50,next_cursor:'51'},
+    {ingestion_id:ING1,state:'staged',next_action:'continue_pages',last_operation_at:old(59),
+      accepted_pages:12,completed_pages:12,next_cursor:'13'},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee04',state:'processing',next_action:'wait',
+      last_operation_at:old(600),accepted_pages:100,completed_pages:100,next_cursor:'101'},
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee05',state:'staged',next_action:'continue_pages',
+      last_operation_at:null,accepted_pages:0,completed_pages:0,next_cursor:null}
+  ]};
+  const {queue,server}=await makeRelay({
+    file:join(dir,'state.json'),mcpToken:'relay-test-token-00000000000000000000',
+    devices:{desktop:DEVICE},tickMs:15,deliveryMs:100_000,bookNotifier:null,
+    bookActivityReader:async ingestionId=>{
+      if(ingestionId===undefined) {
+        inventoryCalls.push(now);
+        return inventory;
+      }
+      bookCalls.push(ingestionId);
+      return {state:'staged',next_action:'continue_pages',last_operation_at:old(61),
+        accepted_pages:18,completed_pages:18,next_cursor:'19'};
+    }
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{
+    await new Promise(resolve=>server.close(resolve));
+    await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:20});
+  });
+  for(let i=0;i<50&&bookCalls.length<2;i++)
+    await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(inventoryCalls.length,1);
+  assert.deepEqual(queue.activeBooks().map(book=>book.ingestion_id),[ING3,ING2]);
+  assert.deepEqual(new Set(bookCalls),new Set([ING3,ING2]));
+  const repeated=await queue.discoverBooks(inventory);
+  assert.equal(repeated.queued,0,'the same inventory cannot enqueue a second task');
+  const saved=JSON.parse(await readFile(queue.file,'utf8'));
+  assert.equal(saved.book_tasks.length,2,'discovery uses the existing durable queue');
+  for(const task of saved.book_tasks) {
+    const job=queue.status(task.id);
+    assert.equal(job.status,'queued','offline Chrome leaves the task queued for existing delivery');
+    assert.equal(job.effort,'high');
+    assert.equal(job.chat_url,null,'each discovered ingestion starts in a new ChatGPT chat');
+  }
+});
 
 
 
@@ -1116,21 +1178,28 @@ test('a settled book poll observes exact completion before the silence handoff',
   assert.ok(f.q.status(first.job_id).page_completed_at);
 });
 
-test('three-hour reader cycle waits for issued work and then gives the full rest',async t=>{
+test('eight-hour reader cycle waits for issued work and then gives a full one-hour rest',async t=>{
   const f=await fixture(t,{random:()=>0});
   const first=await f.start();await f.deliver(first);
   await f.q.modelReport({job_id:first.job_id,status:'started'});
   await f.activity(first,'processing');
-  f.advance(3*60*60_000);await f.activity(first,'processing');await f.q.tick();
+  f.advance(8*60*60_000);await f.activity(first,'processing');await f.q.tick();
   assert.equal(f.q.status(first.job_id).book_task.rest_until,null,'issued work keeps its original turn');
   assert.equal(await f.q.claim('desktop'),null);
   await f.q.modelReport({job_id:first.job_id,status:'done'});
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
-  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+35*60_000).toISOString());
-  f.advance(34*60_000);await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
-  assert.equal(await f.q.claim('desktop'),null);
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+60*60_000).toISOString());
+  f.advance(59*60_000);await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'the full rest is not shortened');
   f.advance(60_000);await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
-  assert.equal((await f.q.claim('desktop')).book_task_id,first.job_id);
+  const resumed=await f.q.claim('desktop');assert.equal(resumed.book_task_id,first.job_id);
+  await f.q.report('desktop',{job_id:resumed.id,status:'sent',chat_url:CHAT});
+  await f.q.modelReport({job_id:resumed.id,status:'started'});
+  f.advance(8*60*60_000);
+  await f.q.modelReport({job_id:resumed.id,status:'done'});
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),16);await f.q.tick();
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+60*60_000).toISOString(),
+    'the eight-hour work window restarts after the first full break');
 });
 
 test('a single refusal is retried once; progress after the retry keeps the book without notices',async t=>{
@@ -1195,11 +1264,9 @@ test('a fully idle maximum rest is already served before a delayed scheduler obs
     await f.q.modelReport({job_id:first.job_id,status:'done'});
     const saved=JSON.parse(await readFile(f.file,'utf8'));
     saved.book_cycles[first.job_id]={started_at:f.now()-4*60*60_000,
-      ...(assigned?{resume_at:f.now()+60*60_000}:{})};
+      ...(assigned?{resume_at:f.now()-60*60_000}:{})};
     await writeFile(f.file,JSON.stringify(saved));
     f.advance(24*60*60_000);
-    // A stale automatic rest can also be assigned only when this slot is re-enabled.
-    if(assigned){saved.book_cycles[first.job_id].resume_at=f.now()+60*60_000;await writeFile(f.file,JSON.stringify(saved));}
     const restored=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});await restored.initialize();
     await restored.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
       last_operation_at:new Date(f.now()-24*60*60_000).toISOString(),accepted_pages:14,next_cursor:'40'});
@@ -1211,18 +1278,22 @@ test('a fully idle maximum rest is already served before a delayed scheduler obs
 });
 
 
-test('book rest includes an hour already spent waiting for the shared runtime',async t=>{
+test('the one-hour rest begins only after the issued reader turn has settled',async t=>{
   const f=await fixture(t,{random:()=>0});
   const first=await f.start();await f.deliver(first);
   await f.q.modelReport({job_id:first.job_id,status:'started'});
-  f.advance(3*60*60_000);
+  f.advance(8*60*60_000);
   await f.q.modelReport({job_id:first.job_id,status:'blocked',summary:'RKB target warming; waiting for service'});
   const lastWork=new Date(f.now()).toISOString();
   await f.activity(first,'processing',lastWork,15);await f.q.tick();
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,null,'pending RKB processing is not yet a rest');
   f.advance(60*60_000);await f.activity(first,'staged',lastWork,15);await f.q.tick();
-  // Existing minute tick expires the rest; the waiting hour already served it.
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+60*60_000).toISOString());
+  assert.equal(await f.q.claim('desktop'),null);
+  f.advance(59*60_000);await f.activity(first,'staged',lastWork,15);await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'runtime waiting before rest cannot shorten the scheduled break');
   f.advance(60_000);await f.activity(first,'staged',lastWork,15);await f.q.tick();
-  assert.ok(await f.q.claim('desktop'),'do not start another35minutes of rest after an hour idle');
+  assert.ok(await f.q.claim('desktop'),'resume after the full one-hour import rest');
 });
 
 
@@ -1245,26 +1316,102 @@ test('zero book capacity pauses new delivery and preserves sent jobs and rest cl
 });
 
 
-test('temporary six-hour reader window continues at three hours and rests at six',async t=>{
-  const f=await fixture(t,{random:()=>0,bookWorkMs:6*60*60_000});
+test('the default reader schedule is eight hours on and one full hour off',async t=>{
+  const f=await fixture(t,{random:()=>0});
   const first=await f.start();await f.deliver(first);
   await f.q.modelReport({job_id:first.job_id,status:'started'});
   await f.activity(first,'processing');
-  f.advance(3*60*60_000);
+  f.advance(4*60*60_000);
   await f.q.modelReport({job_id:first.job_id,status:'done'});
   await f.activity(first,'staged',new Date(f.now()).toISOString(),15);await f.q.tick();
   const next=await f.q.claim('desktop');
-  assert.equal(next?.book_task_id,first.job_id,'temporary override does not rest after three hours');
+  assert.equal(next?.book_task_id,first.job_id,'the reader continues inside the eight-hour window');
   await f.q.report('desktop',{job_id:next.id,status:'sent',chat_url:CHAT});
   await f.q.modelReport({job_id:next.id,status:'started'});
-  f.advance(3*60*60_000);
+  f.advance(4*60*60_000);
   await f.q.modelReport({job_id:next.id,status:'done'});
   await f.activity(first,'staged',new Date(f.now()).toISOString(),16);await f.q.tick();
-  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+35*60_000).toISOString());
+  assert.equal(f.q.status(first.job_id).book_task.rest_until,new Date(f.now()+60*60_000).toISOString());
   assert.equal(await f.q.claim('desktop'),null);
 });
 
- test('page silence uses complete-page growth, not repeated RKB operations',async t=>{
+ test('TEXT acceptance alone does not finish a reader turn before SEM publication',async t=>{
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const snapshot=(completed_pages,stamp=new Date(f.now()).toISOString())=>f.q.bookActivity({
+    book_task_id:first.job_id,state:'staged',next_action:'continue_pages',last_operation_at:stamp,
+    total_pages:10,accepted_pages:5,completed_pages,semantic_pending_pages:5-completed_pages,next_cursor:'6'});
+  await snapshot(4);
+  await f.q.modelReport({job_id:first.job_id,status:'done'});
+  f.advance(1);
+  await snapshot(4);await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'TEXT-only acceptance does not release the reader for a new turn');
+  await snapshot(5);await f.q.tick();
+  const next=await f.q.claim('desktop');
+  assert.equal(next?.action,'continue','the turn resumes only after a new TEXT+SEM-complete page');
+  assert.equal(f.q.status(first.job_id).book_task.total_pages,10);
+  assert.equal(f.q.status(first.job_id).book_task.semantic_pending_pages,0);
+});
+
+
+test('SEM-only completion between replacement assignment and delivery is real progress',async t=>{
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const sample=(completed_pages,stamp)=>f.q.bookActivity({book_task_id:first.job_id,state:'staged',
+    next_action:'continue_pages',last_operation_at:stamp,total_pages:10,accepted_pages:5,
+    completed_pages,semantic_pending_pages:5-completed_pages,next_cursor:'6'});
+  const initial=new Date(f.now()).toISOString();await sample(3,initial);
+  f.advance(21*60_000);await sample(3,initial);await f.q.tick();
+  const replacement=await f.q.claim('desktop');assert.equal(replacement?.action,'start');
+  await sample(4,new Date(f.now()).toISOString());
+  await f.q.report('desktop',{job_id:replacement.id,status:'sent',chat_url:NEXT});
+  await f.q.tick();
+  assert.equal(f.q.status(first.job_id).book_task.no_progress_new_chats,0,
+    'an SEM receipt arriving before delivery prevents a false no-progress increment');
+  assert.equal(f.q.status(first.job_id).book_task.completed_pages,4);
+  assert.equal(f.q.status(first.job_id).book_task.semantic_pending_pages,1);
+});
+
+
+test('two automatic replacement chats without TEXT+SEM progress stop before a third replacement',async t=>{
+  const f=await fixture(t);
+  const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const lastOperation=new Date(f.now()).toISOString();
+  const sample=()=>f.q.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:lastOperation,total_pages:10,accepted_pages:5,completed_pages:3,
+    semantic_pending_pages:2,next_cursor:'6'});
+  await sample();
+  for(const [index,url] of [[1,NEXT],[2,THIRD]]) {
+    f.advance(21*60_000);await sample();await f.q.tick();
+    const replacement=await f.q.claim('desktop');
+    assert.equal(replacement?.action,'start');
+    assert.equal(replacement.handoff_reason,'book_silent');
+    await f.q.report('desktop',{job_id:replacement.id,status:'sent',chat_url:url});
+    await f.q.tick();
+    assert.equal(f.q.status(first.job_id).book_task.no_progress_new_chats,index);
+    await f.q.modelReport({job_id:replacement.id,status:'started'});
+    await f.q.modelReport({job_id:replacement.id,status:'done'});
+    await sample();await f.q.tick();
+  }
+  f.advance(21*60_000);await sample();await f.q.tick();
+  const stopped=f.q.status(first.job_id).book_task;
+  assert.equal(stopped.state,'failed');
+  assert.equal(stopped.terminal_reason,'no_progress_after_two_replacements');
+  assert.equal(stopped.no_progress_new_chats,2);
+  assert.equal(stopped.total_pages,10);
+  assert.equal(stopped.accepted_pages,5);
+  assert.equal(stopped.completed_pages,3);
+  assert.equal(stopped.semantic_pending_pages,2);
+  assert.match(stopped.terminal_summary,/Stopped before a third replacement chat/);
+  assert.equal(await f.q.claim('desktop'),null,'the failed task cannot send another reader');
+  const inventory=await f.q.discoverBooks({books:[{ingestion_id:ING1,state:'staged',next_action:'continue_pages',
+    last_operation_at:lastOperation,total_pages:10,accepted_pages:5,completed_pages:3,semantic_pending_pages:2}]});
+  assert.equal(inventory.queued,0,'the same unfinished ingestion is not rediscovered into a retry loop');
+});
+
+
+test('page silence uses complete-page growth, not repeated RKB operations',async t=>{
   for(const grows of [false,true]) {
     const f=await fixture(t);
     const first=await f.start();await f.deliver(first);
