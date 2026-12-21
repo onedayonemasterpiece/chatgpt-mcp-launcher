@@ -58,6 +58,13 @@ test('model callback proves delivery after a browser composer block without a re
   const after=JSON.parse(await readFile(f.file,'utf8'));
   assert.equal(f.q.status(first.job_id).status,'sent','the exact conversation callback proves delivery');
   assert.equal(f.q.status(first.job_id).model_status,'started');
+  await f.q.report('desktop',{job_id:first.job_id,status:'sent',chat_url:CHAT,
+    message:'New chat created via Send button. Reasoning control was not found in this composer.',
+    page_state:{url_kind:'conversation',composer:'present',composer_text:'empty',answering:true,user_messages:1,assistant_messages:0}});
+  assert.match(f.q.status(first.job_id).message,/Reasoning control was not found/,
+    'the late Chrome receipt survives the same sent status');
+  assert.equal(f.q.status(first.job_id).page_state.answering,true);
+  assert.equal(f.q.status(first.job_id).result_chat_url,CHAT);
   assert.equal(after.jobs.length,before.jobs.length,'no replacement or resend is created');
   const cycle=after.book_cycles[first.job_id];
   assert.equal(cycle.started_at,f.now(),'start the existing work clock on proved delivery');
@@ -137,7 +144,7 @@ async function fixture(t,{random=Math.random,bookConcurrency=4,bookWorkMs}={}) {
   await q.initialize();
   const start=async(books=[{ingestion_id:ING1}],request_id='books-1')=>q.enqueue({
     action:'start',request_id,prompt:'Начни импорт первой книги.',
-    slack_thread_url:THREAD,book:{books,continuation_prompt:CONTINUE}
+    slack_thread_url:THREAD,book:{books:books.map((book,index)=>({...book,title:book.title||`Test book ${index+1}`})),continuation_prompt:CONTINUE}
   });
   const deliver=async(job,url=CHAT)=>{
     const claimed=await q.claim('desktop');
@@ -343,7 +350,7 @@ test('status-only activity is not import progress; accepted pages resume a compl
   assert.equal(next.chat_url,null);
 });
 
-test('book title survives queue persistence and appears first in reader prompt and Slack notice; untitled stays unchanged',async t=>{
+test('book title survives persistence and appears in prompts/notices; missing title is rejected',async t=>{
   const f=await fixture(t);
   const title='Кёнигсбергский зоопарк';
   const first=await f.start([{ingestion_id:ING1,title}],'titled-book');
@@ -359,10 +366,12 @@ test('book title survives queue persistence and appears first in reader prompt a
   await assert.rejects(f.start([{ingestion_id:ING3,title:'x'.repeat(301)}],'too-long-title'),/book.books\[\].title/);
 
   const legacy=await fixture(t);
-  const old=await legacy.start([{ingestion_id:ING2}],'untitled-book');
-  assert.ok((await legacy.deliver(old)).own_text.startsWith(`(Книга 1 из 1: ingestion_id=${ING2}`));
+  const old=await legacy.start([{ingestion_id:ING2}],'titled-by-test-fixture');
+  assert.ok((await legacy.deliver(old)).own_text.startsWith('(Книга 1 из 1: «Test book 1»'));
   await legacy.activity(old,'failed');await legacy.q.tick();
-  assert.ok(bookNoticeText(legacy.q.pendingBookNotices()[0]).includes(`; ingestion_id=${ING2}; book=1/1;`));
+  assert.ok(bookNoticeText(legacy.q.pendingBookNotices()[0]).includes('Test book 1'));
+  await assert.rejects(legacy.q.enqueue({action:'start',prompt:'Import',slack_thread_url:THREAD,
+    book:{books:[{ingestion_id:ING3}],continuation_prompt:CONTINUE}}),/book.books\[\]\.title/);
 });
 
 test('30-minute active reading creates no browser probes; a completed turn starts a fresh chat',async t=>{
@@ -375,11 +384,11 @@ test('30-minute active reading creates no browser probes; a completed turn start
   await f.q.modelReport({job_id:first.job_id,status:'started'});
   for(let minute=0;minute<30;minute++) {
     f.advance(60_000);
-    await f.activity(first);
+    await f.activity(first,'staged',new Date(f.now()).toISOString(),15+minute,15+minute);
     await f.q.tick();
-    assert.equal(await f.q.claim('desktop'),null,'ongoing RKB reading needs no browser inspection or continuation');
+    assert.equal(await f.q.claim('desktop'),null,'real TEXT+SEM page growth keeps the current reader');
   }
-  await f.activity(first,'staged',new Date(f.now()).toISOString(),15);
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),45,45);
   await f.q.modelReport({job_id:first.job_id,status:'done',summary:'End of a real working turn'});
   await f.q.tick();
   const next=await f.q.claim('desktop');
@@ -681,7 +690,7 @@ test('one ingestion belongs to at most one live list, including its future books
     /canonical ingestion_id/,'RKB endpoint cannot resolve locator-only');
   await assert.rejects(f.start([{ingestion_id:ING1},{ingestion_id:ING1}],'duplicate'),/Duplicate ingestion_id/);
   await assert.rejects(f.q.enqueue({action:'start',prompt:'Import without report destination',
-    book:{books:[{ingestion_id:ING3}],continuation_prompt:CONTINUE}}),/requires slack_thread_url/);
+    book:{books:[{ingestion_id:ING3,title:'Book three'}],continuation_prompt:CONTINUE}}),/requires slack_thread_url/);
   assert.equal(f.q.activeBooks().length,1);
   assert.equal(f.q.activeBooks()[0].book_task_id,first.job_id);
 });
@@ -774,7 +783,7 @@ test('existing relay timer invokes injected RKB test double only for active inge
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   const first=await queue.enqueue({action:'start',prompt:'Import',request_id:'poll-double',
-    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1}],continuation_prompt:CONTINUE}});
+    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1,title:'Book one'}],continuation_prompt:CONTINUE}});
   await new Promise(resolve=>setTimeout(resolve,120));
   assert.deepEqual(calls,[ING1],'only one activity poll in initial five-minute interval');
   assert.equal(queue.status(first.job_id).book_task.activity_state,'staged');
@@ -799,7 +808,7 @@ test('existing relay poll discovers finalization within a minute without a model
     await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:20});
   });
   const first=await queue.enqueue({action:'start',prompt:'Import',request_id:'minute-progress',
-    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1},{ingestion_id:ING2}],continuation_prompt:CONTINUE}});
+    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1,title:'Book one'},{ingestion_id:ING2,title:'Book two'}],continuation_prompt:CONTINUE}});
   await queue.claim('desktop');await queue.report('desktop',{job_id:first.job_id,status:'sent',chat_url:CHAT});
   await queue.modelReport({job_id:first.job_id,status:'started'});
   for(let i=0;i<30&&!calls;i++)await new Promise(resolve=>setTimeout(resolve,20));
@@ -827,7 +836,7 @@ test('a completed book report refreshes stale activity before another continuati
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   const first=await queue.enqueue({action:'start',prompt:'Import',request_id:'terminal-activity',
-    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1}],continuation_prompt:CONTINUE}});
+    slack_thread_url:THREAD,book:{books:[{ingestion_id:ING1,title:'Book one'}],continuation_prompt:CONTINUE}});
   const claimed=await queue.claim('desktop');
   await queue.report('desktop',{job_id:claimed.id,status:'sent',chat_url:CHAT});
   for(let i=0;i<100&&!calls;i++)await new Promise(resolve=>setTimeout(resolve,20));
@@ -1014,15 +1023,15 @@ test('existing relay tick discovers only hour-idle staged books and persists one
   const inventoryCalls=[],bookCalls=[];
   const old=minutes=>new Date(now-minutes*60_000).toISOString();
   const inventory={books:[
-    {ingestion_id:ING3,state:'staged',next_action:'continue_pages',last_operation_at:old(61),
+    {ingestion_id:ING3,title:'Discovered book three',state:'staged',next_action:'continue_pages',last_operation_at:old(61),
       accepted_pages:18,completed_pages:18,next_cursor:'19'},
-    {ingestion_id:ING2,state:'staged',next_action:'continue_pages',last_operation_at:old(180),
+    {ingestion_id:ING2,title:'Discovered book two',state:'staged',next_action:'continue_pages',last_operation_at:old(180),
       accepted_pages:50,completed_pages:50,next_cursor:'51'},
-    {ingestion_id:ING1,state:'staged',next_action:'continue_pages',last_operation_at:old(59),
+    {ingestion_id:ING1,title:'Discovered book one',state:'staged',next_action:'continue_pages',last_operation_at:old(59),
       accepted_pages:12,completed_pages:12,next_cursor:'13'},
-    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee04',state:'processing',next_action:'wait',
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee04',title:'Processing book',state:'processing',next_action:'wait',
       last_operation_at:old(600),accepted_pages:100,completed_pages:100,next_cursor:'101'},
-    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee05',state:'staged',next_action:'continue_pages',
+    {ingestion_id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee05',title:'No activity book',state:'staged',next_action:'continue_pages',
       last_operation_at:null,accepted_pages:0,completed_pages:0,next_cursor:null}
   ]};
   const {queue,server}=await makeRelay({
@@ -1080,14 +1089,24 @@ test('silent registered reader is replaced without browser Stop or manual reconc
 
 
 
-test('recent activity and pending RKB save never create a replacement or browser probe',async t=>{
-  for(const [state,age] of [['staged',19],['processing',25]]) {
-    const f=await fixture(t);const first=await f.start();await f.deliver(first);
-    await f.q.modelReport({job_id:first.job_id,status:'started'});
-    const operation=new Date(f.now()).toISOString();f.advance(age*60_000);
-    await f.activity(first,state,operation);await f.q.tick();
-    assert.equal(await f.q.claim('desktop'),null);
-  }
+test('recent TEXT+SEM completion and pending RKB save prevent a replacement',async t=>{
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const completedAt=new Date(f.now()).toISOString();
+  f.advance(7*60_000);
+  await f.q.bookActivity({book_task_id:first.job_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(f.now()).toISOString(),last_completed_page_at:completedAt,
+    total_pages:20,accepted_pages:14,completed_pages:14,semantic_pending_pages:0,next_cursor:'15'});
+  await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'a complete page less than eight minutes old protects the current reader');
+  const pending=await fixture(t);const other=await pending.start();await pending.deliver(other);
+  await pending.q.modelReport({job_id:other.job_id,status:'started'});
+  pending.advance(25*60_000);
+  await pending.q.bookActivity({book_task_id:other.job_id,state:'processing',next_action:'wait',
+    last_operation_at:new Date(pending.now()).toISOString(),total_pages:20,accepted_pages:14,
+    completed_pages:14,semantic_pending_pages:0,next_cursor:null});
+  await pending.q.tick();
+  assert.equal(await pending.q.claim('desktop'),null,'a pending native RKB save is never replaced');
 });
 
 
@@ -1446,29 +1465,46 @@ test('two automatic replacement chats without TEXT+SEM progress stop before a th
   assert.equal(stopped.semantic_pending_pages,2);
   assert.match(stopped.terminal_summary,/Stopped before a third replacement chat/);
   assert.equal(await f.q.claim('desktop'),null,'the failed task cannot send another reader');
-  const inventory=await f.q.discoverBooks({books:[{ingestion_id:ING1,state:'staged',next_action:'continue_pages',
+  const inventory=await f.q.discoverBooks({books:[{ingestion_id:ING1,title:'Discovered book',state:'staged',next_action:'continue_pages',
     last_operation_at:lastOperation,total_pages:10,accepted_pages:5,completed_pages:3,semantic_pending_pages:2}]});
   assert.equal(inventory.queued,0,'the same unfinished ingestion is not rediscovered into a retry loop');
 });
 
 
-test('page silence uses complete-page growth, not repeated RKB operations',async t=>{
-  for(const grows of [false,true]) {
-    const f=await fixture(t);
-    const first=await f.start();await f.deliver(first);
-    await f.q.modelReport({job_id:first.job_id,status:'started'});
-    const activity=completed_pages=>f.q.bookActivity({book_task_id:first.job_id,state:'staged',
-      next_action:'continue_pages',last_operation_at:new Date(f.now()).toISOString(),
-      accepted_pages:20,completed_pages,next_cursor:'20'});
-    await activity(10);
-    f.advance(21*60_000);
-    await activity(grows?11:10);await f.q.tick();
-    const next=await f.q.claim('desktop');
-    if(grows)assert.equal(next,null,'new complete page keeps its reader');
-    else {
-      assert.equal(next?.action,'start','operations without complete pages do not postpone takeover');
-      assert.equal(next.handoff_reason,'book_silent');
-      assert.equal(next.previous_chat_url,CHAT);
-    }
-  }
+test('eight-minute handoff ignores status polls, but waits for fresh model progress and TEXT+SEM growth',async t=>{
+  const f=await fixture(t);
+  const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const activity=()=>f.q.bookActivity({book_task_id:first.job_id,state:'staged',
+    next_action:'continue_pages',last_operation_at:new Date(f.now()).toISOString(),
+    accepted_pages:20,completed_pages:10,semantic_pending_pages:10,next_cursor:'20'});
+  await activity();
+  f.advance(7*60_000);
+  await f.q.modelReport({job_id:first.job_id,status:'progress',summary:'Still reviewing the current batch'});
+  await activity();await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'recent model progress prevents takeover');
+  f.advance(8*60_000);
+  await activity();await f.q.tick();
+  const next=await f.q.claim('desktop');
+  assert.equal(next?.action,'start','status operations alone do not renew the page-production clock');
+  assert.equal(next.handoff_reason,'book_silent');
+  assert.equal(next.previous_chat_url,CHAT);
+  assert.match(next.prompt,/«Test book 1»/,'the readable title is in the successor prompt');
+  assert.match(next.prompt,/book_pages\(batch_size=4\)/,'the packet recommendation is present');
+  assert.match(next.prompt,/уменьши пакет до 1–2 страниц/,'the model can reduce packet size for difficult pages');
+});
+
+test('the first owner-scoped activity title is retained and used by a silent replacement prompt',async t=>{
+  const f=await fixture(t);
+  const first=await f.start([{ingestion_id:ING1,title:'Initial title'}]);await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  const snapshot=()=>f.q.bookActivity({book_task_id:first.job_id,title:'Authoritative RKB title',
+    state:'staged',next_action:'continue_pages',last_operation_at:new Date(f.now()).toISOString(),
+    total_pages:20,accepted_pages:10,completed_pages:10,semantic_pending_pages:0,next_cursor:'11'});
+  await snapshot();
+  assert.equal(f.q.status(first.job_id).book_task.title,'Authoritative RKB title');
+  f.advance(9*60_000);await snapshot();await f.q.tick();
+  const next=await f.q.claim('desktop');
+  assert.equal(next?.action,'start');
+  assert.match(next.prompt,/«Authoritative RKB title»/);
 });
