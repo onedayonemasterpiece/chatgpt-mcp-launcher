@@ -27,7 +27,7 @@ async function fixture(t,{random=Math.random}={}) {
   await q.initialize();
   const start=async(books=[{ingestion_id:ING1}],request_id='books-1')=>q.enqueue({
     action:'start',request_id,prompt:'Начни импорт первой книги.',
-    slack_thread_url:THREAD,book:{books,continuation_prompt:CONTINUE}
+    slack_thread_url:THREAD,book:{books:books.map((book,index)=>({...book,title:book.title||`Test unavailable book ${index+1}`})),continuation_prompt:CONTINUE}
   });
   const deliver=async(job,url=CHAT)=>{
     const claimed=await q.claim('desktop');

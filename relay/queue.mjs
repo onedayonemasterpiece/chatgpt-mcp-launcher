@@ -18,7 +18,8 @@ const MAX_CONTINUATIONS = 5;
 const BOOK_CONCURRENCY = 4;
 const BOOK_WORK_MS = 8 * 60 * 60_000;
 const BOOK_REST_MS = 60 * 60_000;
-const BOOK_SILENCE_MS = 20 * 60_000;
+const BOOK_SILENCE_MS = 8 * 60_000;
+const BOOK_SAFETY_RETRY_MS = 20 * 60_000;
 const BOOK_DISCOVERY_SILENCE_MS = 60 * 60_000;
 const BOOK_INTERNAL = Symbol('book relay tick'); // cannot be supplied over MCP JSON
 const clientSafetyMarker=s=>typeof s==='string'&&
@@ -92,13 +93,14 @@ export function callbackFooter(jobId) {
 const BOOK_FOOTER = ' Импортируй книгу по инструкциям MCP RKB до продуктового завершения: TEXT-страница сама по себе не означает готовность — '+
   'для каждой принятой страницы должна завершиться SEM-семантика. Продолжай status/continue до авторитетного RKB state=finalized и next_action=done; '+
   'не объявляй книгу завершённой при staged, processing/wait или semantic_pending_pages>0. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
+  'Для эффективности запрашивай book_pages(batch_size=4) и объединяй в один bounded stage пакет до четырёх страниц, только когда их можно надёжно вычитать и согласованно разобрать; для сложной вёрстки, таблиц, иллюстраций, сносок или большого объёма фактов уменьши пакет до 1–2 страниц. Реальный renderer может вернуть меньше запрошенного: обрабатывай только реально выданные страницы. Никогда не сокращай исходный текст, не пропускай детали и не включай непросмотренные страницы ради размера пакета. '+
   'Если OpenAI явно отклонил вызов book_ingest клиентской проверкой безопасности, вызови '+
   'chatgpt_report(status=blocked, failure_kind=client_safety_rejection, summary=точный текст отказа; '+
   'без поля failure_kind начни summary с "failure_kind=client_safety_rejection. "). Ходы в Slack не публикуй.';
 // The caller's prompt texts are not forwarded: import must work from MCP instructions alone.
 const bookPrompt=(task,index)=>{
   const selector=task.books[index];
-  return '(Книга '+(index+1)+' из '+task.books.length+': '+(selector.title?'«'+selector.title+'», ':'')+'ingestion_id='+selector.ingestion_id+
+  return '(Книга '+(index+1)+' из '+task.books.length+': «'+selector.title+'», ingestion_id='+selector.ingestion_id+
     (selector.telegram_original?', telegram_original='+selector.telegram_original:'')+
     '. Сначала book_ingest(status) по этому ingestion_id.)';
 };
@@ -238,13 +240,11 @@ export class FileQueue {
   #bookSilent(task,job,now) {
     const activity=task.activity;
     const last=Date.parse(Number.isInteger(activity?.completed_pages)&&activity.completed_pages>0
-      ?activity.last_completed_page_at||activity.page_progress_observed_at||activity.last_operation_at||job.created_at
-      :activity?.last_operation_at||job.created_at);
-    const recentRkbActivity=(activity?.recent_operation_count||0)>=3&&
-      now-Date.parse(activity?.last_operation_at||'')<BOOK_SILENCE_MS;
-    return !recentRkbActivity&&activity?.state==='staged'&&activity.next_action==='continue_pages'&&
+      ?activity.last_completed_page_at||activity.page_progress_observed_at||job.created_at
+      :activity?.page_progress_observed_at||job.created_at);
+    return activity?.state==='staged'&&activity.next_action==='continue_pages'&&
       now-Date.parse(activity.checked_at||'')<=7*60_000&&Number.isFinite(last)&&
-      now-last>=BOOK_SILENCE_MS&&now-Date.parse(job.model_started_at||
+      now-last>=BOOK_SILENCE_MS&&now-Date.parse(job.model_last_report_at||job.model_started_at||
         (job.status==='sent'?job.reported_at:null)||job.claimed_at||job.created_at)>=BOOK_SILENCE_MS;
   }
   #advanceBookRest(now) {
@@ -442,8 +442,7 @@ export class FileQueue {
             throw Error('Each book needs a canonical ingestion_id (RKB activity API has no telegram_original lookup)');
           if(selector.telegram_original!==undefined)
             requireString(selector.telegram_original,'book.books[].telegram_original',1000);
-          if(selector.title!==undefined)
-            requireString(selector.title,'book.books[].title',300);
+          requireString(selector.title,'book.books[].title',300);
         }
         if(new Set(book.books.map(x=>x.ingestion_id)).size!==book.books.length)
           throw Error('Duplicate ingestion_id in book list');
@@ -965,9 +964,8 @@ export class FileQueue {
           item.next_action!=='continue_pages') continue;
         const stamp=safeDate(item.last_operation_at);
         if(!stamp||this.now()-Date.parse(stamp)<BOOK_DISCOVERY_SILENCE_MS) continue;
-        const selector={ingestion_id:item.ingestion_id};
-        if(typeof item.title==='string'&&item.title.trim())
-          selector.title=item.title.trim().slice(0,300);
+        if(typeof item.title!=='string'||!item.title.trim())continue;
+        const selector={ingestion_id:item.ingestion_id,title:item.title.trim().slice(0,300)};
         candidates.push(selector);
         known.add(item.ingestion_id);
       }
@@ -999,6 +997,8 @@ export class FileQueue {
       const task=this.#state.book_tasks.find(t=>t.id===data.book_task_id);
       if(!task)throw Error('Unknown book_task_id');
       if(task.state!=='active')return this.#bookPublic(task);
+      if(typeof data.title==='string'&&data.title.trim())
+        task.books[task.index].title=data.title.trim().slice(0,300);
       const expected={processing:'wait',staged:'continue_pages',finalized:'done',failed:'blocker'};
       const state=requireString(data.state,'state',32);
       if(state!=='unavailable'&&(!Object.hasOwn(expected,state)||data.next_action!==expected[state]))
@@ -1107,7 +1107,7 @@ export class FileQueue {
   }
   #bookPublic(task) {
     return {book_task_id:task.id,state:task.state,ingestion_id:task.books[task.index].ingestion_id,
-      current_book_index:task.index,total_books:task.books.length,
+      title:task.books[task.index].title||null,current_book_index:task.index,total_books:task.books.length,
       current_job_id:task.job_id,last_operation_at:task.activity?.last_operation_at||null,
       activity_state:task.activity?.state||null,next_action:task.activity?.next_action||null,
       total_pages:task.activity?.total_pages??null,
@@ -1190,7 +1190,7 @@ export class FileQueue {
       const refusals=this.#safetyRefusals(task);
       const refusal=refusals[1]||jobs.find(j=>j.book_index===task.index&&j.book_failure_reason==='client_safety_rejection');
       const retry=!refusal&&refusals.length===1&&job===refusals[0]&&
-        now-Date.parse(job.model_finished_at||job.model_last_report_at||job.created_at)>=BOOK_SILENCE_MS;
+        now-Date.parse(job.model_finished_at||job.model_last_report_at||job.created_at)>=BOOK_SAFETY_RETRY_MS;
       if(refusal) {
         await this.#recordBookSafetyFailure(task,refusal,refusal.model_summary,now);
         changed=true;
@@ -1451,14 +1451,23 @@ export class FileQueue {
       if(job.status!=='claimed' && !job.timed_out) {
         if(job.status===data.status) {
           // ChatGPT may confirm via chatgpt_report before Chrome reports back:
-          // still take the conversation address from Chrome's report.
+          // preserve the later browser receipt even when both reports say sent.
+          let changed=false;
           const late=canonicalChatUrl(data.chat_url);
           if(late && !job.result_chat_url &&
             (job.delivery_action==='start'?late!==job.previous_chat_url:(!job.chat_url||late===job.chat_url))) {
             job.result_chat_url=late;
             this.#recordChat(late,deviceId,id,data.status);
-            await this.#save();
+            changed=true;
           }
+          if(typeof data.message==='string'&&data.message&&job.message!==data.message.slice(0,500)) {
+            job.message=data.message.slice(0,500);changed=true;
+          }
+          const observedPage=pageState(data.page_state);
+          if(observedPage) {job.page_state=observedPage;changed=true;}
+          const observedDom=domProbe(data.dom_probe);
+          if(observedDom) {job.dom_probe=observedDom;changed=true;}
+          if(changed)await this.#save();
           return this.#public(job);
         }
         throw Error('Job is not claimed');
