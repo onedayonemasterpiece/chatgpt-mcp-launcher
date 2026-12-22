@@ -661,3 +661,35 @@ The first three discovery starts and the fourth pre-existing e584 continuation a
 - Confirm page105 accepted TEXT+SEM for 20c5 after UUID correction; otherwise keep its task under cooldown and do not repeatedly spawn successors.
 - Confirm the next page after cursor40 for e584 after schema repair.
 - Require five simultaneously productive independent tasks, each with a fresh completed TEXT+SEM page, before changing the existing runtime limit from five to ten.
+
+## 12.10. Five independent book slots now occupied; latest durable page readbacks — 2026-12-22 11:31 UTC
+
+### Five distinct active book tasks
+
+The live Relay reached the configured first-stage capacity of five active book tasks. These are five different existing RKB ingestions; this is slot occupancy, not five newly discovered books and not five productive books.
+
+| Book task | RKB ingestion | Current chat/job | RKB position |
+|---|---|---|---|
+| ea56eca2-b338-4ff6-9a57-af42379133f2 | 0881f6eb-d28b-40b1-8030-b878797d53fc | 455a3ac4-761a-4988-afab-3b8520d4927a / 6b2a5d9d-7128-83eb-af6a-ce3e257fdf95 | accepted 113, completed 111, 2 SEM pending, cursor 109 |
+| 191d0ca3-f91c-4751-a1a8-a6778d5e3386 | 20c5f042-c8ff-4061-838c-37b3d695d462 | b2c38e45-dfc1-4694-997f-7859dd30ac29 / 6b2a5c6f-eb74-83eb-9f2f-71d5955f005a | accepted 105 at latest status, next cursor 105; pending research warning |
+| 19ccd1c9-2fff-42a7-9634-67f76638c21a | e4d3f6fa-e4d8-4953-9511-c8c49bc689c7 | original 0993dc69… chat chain; latest visible successor chat 6b2a5cac-6bf8-83eb-b7f8-e322d1f882bc | cursor 6, state needs_review; archive verified |
+| 94526144-c93e-4cb5-bf2f-4e68c188617c | e58451fe-893f-49ad-9e18-080a9339c700 | f9158f18-d42f-4d37-918b-2b4d0066de30 / 6b2a5bba-ac7c-83eb-8f31-1bfa6e0fd2b8 | accepted 41, completed 40, 1 SEM pending, cursor 41 |
+| 09e04bbe-e875-4246-8b82-f1537b5ece9c | 4a762c75-7424-414c-91d0-b02e49b6c195 | a4444eb4-3f88-43a6-9ca0-720eaa780bd7 / 6b2a5f24-91e0-83eb-b509-db52642d6c50 | accepted 13, completed 10, 3 SEM pending, cursor 10 |
+
+The fifth task is an existing automatic continuation of «Балтийский альманах. № 18», not a new import and not work initiated by a manual start in this session. Its delivery receipt confirms reasoning mode enabled and verified.
+
+### New durable readbacks
+
+- 20c5f042-c8ff-4061-838c-37b3d695d462: book_pages(cursor=104) returned accepted_page=true for physical page 104, page_id dcc97148-6b69-58b0-9eaa-24f7146e25b6, four thematic chunks p105-c1 through p105-c4 plus separate footnotes region. RKB status advanced to cursor 105 and changed from native_source_packet_input_invalid to model_authored_research_pending. Physical page 105 (page_id 31afd65f-d146-5446-8a8e-5fea265d5f58) was still not accepted on latest readback. The current model report says it is correcting a malformed page_id UUID and retrying only the unaccepted page.
+- e4d3f6fa-e4d8-4953-9511-c8c49bc689c7: book_pages(cursor=6) returned accepted_page=true for physical page 6, page_id 6f6e6539-6311-5bf7-9160-e0338d3b6aa9, with nine existing regions and nine chunks including newspaper_clipping_6. RKB status changed from staged with missing_figure_review to needs_review, cursor 6, no warnings. The accepted_page readback did not expose a populated illustrations collection. Next step is the same-page semantic/figure review path; keep exact text and chunk identity unchanged. A continue attempt into successor chat 6b2a5cac was refused by Launcher as still working/unconfirmed for job 9ecb148a-38c9-4bd6-89c7-b6a1181f72ca; do not duplicate. A read-only job lookup for that job ID returned Job not found, so its work/result is not claimed.
+- 0881f6eb-d28b-40b1-8030-b878797d53fc: latest authoritative status still reports a rejected packet at physical page 109; warning oscillated between native_source_stage_requires_review and native_source_packet_requires_review after readbacks/corrections. Existing accepted_page for page109 lists the six paragraph/section chunks and separate footnotes chunk, but TEXT readback alone does not clear the two SEM-pending count. The current chat 6b2a5d9d has not yet reported a successful new semantic receipt; its last progress at 11:26:06 described a GraphBundle schema correction in progress.
+- e58451fe-893f-49ad-9e18-080a9339c700: physical page 40 is confirmed accepted (page_id 7ab6d071-2b3d-5565-a789-50102840f3a6) with four chunks on baptism, royal services, church architecture, and the 1759 church tumult. Physical page 41 (page_id 9954650e-61a3-5908-a009-e8f277ceb5b8) is the next unaccepted page; its source image is readable and the model has reported splitting the rejected mixed packet into the SEM correction for page40 and a new stage for page41. RKB remains cursor41 with one SEM pending and native_source_packet_requires_review.
+- 4a762c75-7424-414c-91d0-b02e49b6c195 («Балтийский альманах. № 18»): cursor10 is not accepted. The returned source page is physical index10, page_id d375fcfc-d385-579b-b170-2c080fdc3b7c. The exact missing chunk-coverage regions are p11_airport_complex, p11_russia_germany, p11_deruluft, p11_local_airports, p11_pilots, p11_ww2. Its successor has just started and needs to repair this exact packet in the same ingestion.
+
+### Capacity and productivity — do not conflate
+
+At 11:30:43–11:31 UTC live GET /health reported target_books=5, productive_books=1, window_minutes=8, queued=3. This confirms five active independent book-task slots are occupied, but only one satisfies the recent completed TEXT+SEM productivity gate. The first-stage five-book throughput acceptance is **not passed**. Do not raise runtime concurrency to ten. Keep the existing five-slot override until five tasks each show fresh completed TEXT+SEM pages.
+
+### Current next actions
+
+Continue the same five tasks and don't add sixth/seventh windows while all five slots are occupied. Await the exact durable outcomes for page109 SEM correction, page40 SEM/page41 stage, page105 retry, page6 semantic/figure review and page10 chunk coverage. Read back each accepted page and RKB status before counting TEXT+SEM. If a chat becomes blocked, inspect its existing last receipt/reply before considering a single successor; preserve the one-hour cooldown after two empty replacements.
