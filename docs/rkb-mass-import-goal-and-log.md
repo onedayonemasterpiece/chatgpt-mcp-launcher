@@ -541,3 +541,12 @@ Net production line budget and live release state will be recorded after the PR 
 ### Следующий безопасный шаг
 
 Продолжить owner-authorized настройку уже существующего activity-reader credential через штатный механизм. После успешной проверки owner scope — в безопасный момент обновить private Relay env, применить/перезапустить Relay из этого checkout, обновить MCP tool schema и browser extension штатными механизмами, затем проверить live health и фактическую работу пяти независимых книг прежде чем подтверждать throughput на десяти. Не перезапускать RKB, пока в нём выполняются native/page operations.
+
+## 12.5. Final cooldown verification and README alignment — 2026-12-22 09:56 UTC
+
+- Исправлена проверка yield: двух пустых successor и последнего `last_replacement_at` в сочетании с сохранённым RKB `staged/continue_pages` достаточно удерживать слот освобождённым на весь час. Yielded task намеренно не poll-ится, поэтому его status snapshot может быть старше семи минут; прежняя проверка ошибочно возвращала такой task в активные слоты уже через семь минут. Новый regression test явно сдвигает время на 9 минут без status refresh и подтверждает, что другая книга всё ещё занимает слот до истечения полного часа.
+- Финальный книжный набор: **75/75 passed**; финальный полный `npm test`: **245/245 passed, 0 failed** (около 12 секунд).
+- README синхронизирован с кодом: 10 независимых discovery slots, последовательность только внутри явно переданного `books[]`, 8-минутный критерий TEXT+SEM/RKB silence, новые окна для автоматических продолжений, 8 часов работы / 1 час отдыха, full-hour yield после двух пустых successor. Старые описания шести слотов, 20 минут, одного и того же чата, 3 часов и 35–90 минут отдыха удалены.
+- Инцидентный контекст зарегистрирован: `inc_2c3bede0143a3935f1a5bc9c`, sev3; связан с открытым stale-chat handoff incident `inc_afece57a36182dee23a93567`, но не смешивает разные root causes.
+- Исходники остаются в текущей рабочей ветке `chatgpt/serialize-rkb-book-discovery-20261222`, base `c45bee26a7b683846bd3f0c2e4151b3b490dbff9`; изменены README, Relay queue, browser page-driver и два соответствующих тестовых файла. Последний tracked workspace digest перед staging: `0e4bdcea9afd26d7f61019d20040da6b0c856b872c1aab2e0d2f512626d7d454`.
+- Runtime boundary без изменений: исходный Relay процесс и browser extension ещё не обновлены; RKB activity reader config и Relay service bearer остаются неактивными/отсутствующими в safe config. Никакого deploy или live five/ten-book throughput claim не сделано.
