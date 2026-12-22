@@ -693,3 +693,21 @@ At 11:30:43–11:31 UTC live GET /health reported target_books=5, productive_boo
 ### Current next actions
 
 Continue the same five tasks and don't add sixth/seventh windows while all five slots are occupied. Await the exact durable outcomes for page109 SEM correction, page40 SEM/page41 stage, page105 retry, page6 semantic/figure review and page10 chunk coverage. Read back each accepted page and RKB status before counting TEXT+SEM. If a chat becomes blocked, inspect its existing last receipt/reply before considering a single successor; preserve the one-hour cooldown after two empty replacements.
+
+## 12.11. SEM backlog closed for e584; two exact native applies pending — 2026-12-22 11:37 UTC
+
+### Latest authoritative RKB snapshots
+
+- e58451fe-893f-49ad-9e18-080a9339c700: state staged, cursor42, archive verified; Launcher task snapshot now says accepted_pages=42, completed_pages=42, semantic_pending_pages=0. This book has cleared the previously pending SEM page40 and reached 42 TEXT+SEM complete pages. Research continuation warning remains while reading continues; not finalized.
+- 0881f6eb-d28b-40b1-8030-b878797d53fc: RKB state processing/wait, exact native command pending apply and durable outcome; no warnings. Do not retry. The accepted_page readback for page109 already confirms the corrected 21-region/seven-chunk reviewed input, but the operation's durable SEM result is not yet confirmed.
+- 20c5f042-c8ff-4061-838c-37b3d695d462: RKB state processing/wait, exact native command pending apply and durable outcome; no warnings. Do not retry. Prior cursor advanced from 104 to 107, but the latest exact operation is not durable yet.
+- e4d3f6fa-e4d8-4953-9511-c8c49bc689c7: staged, cursor8, archive verified; model_authored_research_pending remains the normal continuation requirement. It has moved from cursor6 to 8. Page6 was TEXT-accepted with its existing figure region/chunk, but illustration and full semantic state still need durable confirmation.
+- 4a762c75-7424-414c-91d0-b02e49b6c195: still staged, cursor10, archive verified, missing_chunk_coverage for six page-10 regions. Its existing successor reports the page has been visually reviewed and is being retried with nine text regions / eight semantic chunks. No new accepted page yet.
+
+### Capacity
+
+Live health at 11:37 UTC: target_books=5, productive_books=2, queued=3, window=8 minutes. Five task slots remain occupied; the five-productive-books acceptance gate remains unmet. e584 is now the strongest verified productive task (42/42); two pending native applies are not counted as complete until readback settles. Keep concurrency at five.
+
+### Operational rule applied
+
+Two RKB operations are explicitly processing/wait. Never resend their exact native packet. Continue only after status returns to staged/needs_review with a fresh next_cursor or accepted-page readback. For needs_review pages where TEXT is already APPLIED, use a same-page semantic-only retry: identical page_id/regions/source_text/chunk keys and refs, changing only the missing story/entity/illustration enrichment; the server separates SEMANTIC from TEXT. Never mix an already published page and a new physical page in the same correction packet.
