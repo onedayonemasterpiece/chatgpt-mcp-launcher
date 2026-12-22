@@ -745,3 +745,47 @@ Two RKB operations are explicitly processing/wait. Never resend their exact nati
 ### Next operational focus
 
 Keep target seven; do not lower or raise it automatically. Continue the seven existing tasks (no new ingestion for these books). Resolve page/SEM packet warnings in-place without replaying accepted TEXT, especially the page-75 review for `e584…`, the GraphBundle/SEM issue for `151b…`, and the packet review for `4a762…`. Reconcile the Handbuch RKB status/task snapshot mismatch before counting it productive. The seven-window dispatch target is met; the seven-productive-book target remains open until health reports `productive_books=7` and individual RKB readbacks support it.
+
+
+## 12.13. Live throughput readback: six delivered chat contexts, four productive books — 2026-12-22 14:40 UTC
+
+This is a new live readback, not a continuation of the 13:59 snapshot. The owner reported seeing six working windows about half an hour earlier; the current Relay evidence is consistent with six distinct delivered chat contexts in the seven selected task slots.
+
+### Live counters and transport
+
+- GET `http://127.0.0.1:8177/health` at 14:39:50 UTC: HTTP 200, `target_books=7`, `productive_books=4`, `window_minutes=8`, `queued=4`.
+- Chrome desktop at 14:39:51 UTC: online, current-session heartbeat true, commands enabled, runtime integrity ok; installed/active revision still matches `5a597de8676fe7e4703547e0baf5b287154f7f73`.
+- Relay PID `262074` remains active since 13:54:54 UTC, `NRestarts=0`.
+- Runtime target is still seven; source hard maximum remains ten.
+- The current seven selected Relay book slots contain **six distinct delivered ChatGPT chat IDs** and one slot with no new chat because delivery was blocked by the fail-closed reasoning-control check. This is a delivery/slot count, not a claim that all six are currently generating text or that all seven are productive.
+
+### Current seven-slot composition
+
+| Slot | Book / ingestion | ChatGPT chat | Current status and durable RKB evidence |
+|---|---|---|---|
+| 1 | Preussische Regesten — `a528e8fa-1f89-4c7d-b011-b3c6fa862f3b` | `6b2a8b62-83f0-83eb-8234-48cce419af48` | **Productive.** Accepted/completed 159/159; last completed page 14:37:56. Archive verified; model-authored research continuation remains. Fresh page and SEM are in the Relay eight-minute window. |
+| 2 | Балтийский альманах № 18 — `4a762c75-7424-414c-91d0-b02e49b6c195` | `6b2a884a-9270-83eb-bc50-d8f2cff44b16` | **Productive.** Accepted/completed 19/19; last completed page 14:33:58. Archive verified; model-authored research continuation remains. |
+| 3 | Culturbilder aus Altpreußen — `b1e74114-d145-4dd8-8635-6c4dc5a8fa53` | `6b2a874f-1fb0-83eb-8d61-061d52850e4c` | **Productive.** Accepted/completed 389/389; last completed page 14:38:56. Archive verified; model-authored research continuation remains. |
+| 4 | Telegram source message 512 — `20c5f042-c8ff-4061-838c-37b3d695d462` | No chat for the current attempt | **Not delivered.** Current start job `3d518f86-8ab9-408a-92a2-11c1c28a4125` is blocked: the «Размышление» control was not found, so no prompt was sent. RKB has 117 accepted / 116 completed and one SEM pending, with a prior native packet input rejection. |
+| 5 | Telegram source message 563 — `807f6a72-023c-45e9-aec6-8e38d53afc57` | `6b2a860b-0bfc-83eb-b280-2d20ece3b05b` | **Productive by the Relay rule.** Pages 0–9 are durably accepted and TEXT+SEM complete (10/10); last completed page 14:32:58. The next 10–12 packet is not yet durably accepted: current RKB readback reports an oversized chunk (642 tokens), while the model reports a corrected packet waiting for apply. Do not count pages 10–12 yet. |
+| 6 | Telegram source message 562 — `6ef8260e-b256-4852-a294-33944e456932` | `6b2a8ba0-4910-83eb-a9da-262ddbd2af92` | **New window, no write yet.** Successor start delivered at 14:39:38; reasoning verified and model started at 14:39:42. RKB accepted/completed 0/0, cursor null. |
+| 7 | Telegram source message 566 — `cbd759e6-94c6-45dd-863d-02df0dc564bb` | `6b2a8b35-4d30-83eb-bea1-4c803568a33b` | **New window, no write yet.** Start delivered at 14:37:48; model progress at 14:39:37 after reading only the title page. RKB accepted/completed 0/0, cursor null; the first TEXT is blocked on the required SourceResearchInput shape. |
+
+### Exactly what the four productive slots mean
+
+The Relay counter is not counting visible tabs or a model saying “working”. It requires an active selected book task, a fresh checked activity snapshot, a completed page with no SEM backlog, and its last completed TEXT+SEM page inside the eight-minute window. At this snapshot the four qualifying tasks are Preussische Regesten, Балтийский альманах, Culturbilder and Telegram 563. The counter reports 4/7; the fifth task is not inferred from a pending native apply.
+
+### Other unfinished contexts outside the selected seven
+
+These tasks remain in the durable queue but are temporarily yielded from the seven selected slots after two consecutive successor chats without confirmed page progress; some old ChatGPT conversations may still be visible/open and are not the same thing as currently selected productive slots.
+
+- `e58451fe-893f-49ad-9e18-080a9339c700` (Die Haupt- und Residenz-Stadt): 76 accepted / 75 completed / 1 SEM pending. The latest model report says pages 76–81 were submitted and a page-82 coverage correction is under way, but the authoritative RKB status still says exact native apply pending; do not credit it as a new completed page until status/readback advances.
+- `0881f6eb-d28b-40b1-8030-b878797d53fc` (Handbuch): 189/189 and zero SEM backlog on already accepted pages; page 190 is rejected because the client input schema for non-empty StageRegionInput is not exposed/accepted. Latest task is blocked; no fresh page.
+- `151b2b79-f25f-45da-81e1-da08fc02d3ef` (Georg Sabinus): 188 accepted / 187 completed / 1 SEM pending; latest model progress diagnoses a GraphBundle key collision on the same-page semantic correction. No fresh accepted page yet.
+- `e4d3f6fa-e4d8-4953-9511-c8c49bc689c7` (Калининград — 70): 49/49 on the last completed page, but the next packet readback reports `native_source_packet_input_invalid`; no fresh accepted page.
+
+### Throughput conclusion
+
+- Owner's observation of six visible working windows is consistent with six distinct delivered chat contexts in the live seven-slot selection; it does not mean six books are writing durable records.
+- Current verified throughput is **4 productive books out of a target of 7**. Two further windows have started but have not yet written their first page. One of the seven selected tasks is blocked before delivery.
+- Keep the live target at seven. Do not raise to ten until seven books actually satisfy the same live TEXT+SEM counter. Continue using each existing ingestion and never replay accepted pages or an operation still in `processing/wait`.
