@@ -711,3 +711,37 @@ Live health at 11:37 UTC: target_books=5, productive_books=2, queued=3, window=8
 ### Operational rule applied
 
 Two RKB operations are explicitly processing/wait. Never resend their exact native packet. Continue only after status returns to staged/needs_review with a fresh next_cursor or accepted-page readback. For needs_review pages where TEXT is already APPLIED, use a same-page semantic-only retry: identical page_id/regions/source_text/chunk keys and refs, changing only the missing story/entity/illustration enrichment; the server separates SEMANTIC from TEXT. Never mix an already published page and a new physical page in the same correction packet.
+
+## 12.12. Runtime concurrency raised to seven; seven distinct book windows dispatched — 2026-12-22 13:59 UTC
+
+### Runtime change
+
+- Owner's requested change applied: `LAUNCHER_BOOK_CONCURRENCY=5` → `7` in the existing protected `/home/dev/.config/chatgpt-launcher/secrets.env`. Exactly one matching line was checked and atomically replaced; no other environment value was read, changed or recreated.
+- The source hard maximum remains `BOOK_CONCURRENCY=10` in `relay/queue.mjs`; no source/default/max change was made.
+- Existing `tools/deploy-existing-relay.sh` was used. Preflight found **0 claimed jobs and 2 queued jobs**, preserved the durable queue, and the script completed exit 0. Health and authenticated MCP tools/list passed (14 tools). No job or ingestion was recreated.
+- Relay now runs as PID `262074`, started at 13:54:54 UTC, active, `NRestarts=0`; live GET /health returns HTTP 200 and `target_books=7`.
+- After the restart the Chrome desktop reported `online=true`, `heartbeat_current_session=true`, `commands_enabled=true`, `runtime_integrity=ok`; installed/active/current revision all equal `5a597de8676fe7e4703547e0baf5b287154f7f73`.
+- Live process/queue inspection showed seven book tasks selected by the existing `activeBooks().slice(0, bookConcurrency)` rule. Each has a different RKB ingestion ID and a distinct active ChatGPT chat ID. The seven dispatches carry verified reasoning-mode delivery receipts; there is no repeated ingestion ID among them.
+
+### Seven simultaneous book contexts
+
+| Slot | Book task ID | RKB ingestion ID | Current ChatGPT chat ID | Latest RKB/task snapshot |
+|---|---|---|---|---|
+| 1 | `94526144-c93e-4cb5-bf2f-4e68c188617c` | `e58451fe-893f-49ad-9e18-080a9339c700` | `6b2a80ff-1fb4-83eb-970d-6cc008c97f4a` | Accepted 76, completed 75, 1 SEM pending; page-75 chunk coverage review |
+| 2 | `ea56eca2-b338-4ff6-9a57-af42379133f2` | `0881f6eb-d28b-40b1-8030-b878797d53fc` | `6b2a7c18-2b54-83eb-b1d1-ff3a7c5d2cc1` | Task snapshot accepted/completed 189/189; current RKB status cursor187 with native packet review warning — status/task snapshot conflict remains to be resolved by readback |
+| 3 | `49c05b4e-16e3-429f-9b74-26ecb2e79d7f` | `151b2b79-f25f-45da-81e1-da08fc02d3ef` | `6b2a7f20-ae7c-83eb-bb0b-0885024c5b53` | Accepted 188, completed 186, 2 SEM pending; needs_review semantic correction |
+| 4 | `4e57ecfd-4354-447d-9957-a6cfa? ` | `a528e8fa-1f89-4c7d-b011-b3c6fa862f3b` | `6b2a7f40-b68c-83eb-935d-fba4346372e3` | Accepted 158, completed 158; model-authored research continuation pending |
+| 5 | `09e04bbe-e875-4246-8b82-f1537b5ece9c` | `4a762c75-7424-414c-91d0-b02e49b6c195` | `6b2a804e-3134-83eb-a8ce-3d54354918a7` | Accepted 13, completed 12, 1 SEM pending; current packet validation review |
+| 6 | `19ccd1c9-2fff-42a7-9634-67f76638c21a` | `e4d3f6fa-e4d8-4953-9511-c8c49bc689c7` | `6b2a74d1-d428-83eb-960a-24b1fd89c9da` | Accepted/completed 49/49, zero SEM pending; current activity checked and TEXT+SEM progress is fresh |
+| 7 | `2dee0460-73e6-4d88-a9d7-7361f5bae4f9` | `b1e74114-d145-4dd8-8635-6c4dc5a8fa53` | `6b2a81d8-3b20-83eb-bb1b-d3112026d11b` | Accepted 386, completed 385, 1 SEM pending; new successor chat started and reasoning verified |
+
+### Live productivity and resources
+
+- Latest live Relay health at 13:58:56 UTC: `{"ok":true,"queued":5,"book_power":{"target_books":7,"productive_books":3,"window_minutes":8}}`.
+- Thus **seven distinct book tasks/chats are now concurrently selected and dispatched**; **three of seven** currently meet the stricter live counter (fresh completed TEXT+SEM inside the eight-minute window). Do not report this as seven productive books yet.
+- Host at the same check: 2.77 GiB RAM total, about 1.25 GiB available; swap free about 1.16 GiB; load averages approximately 1.68 / 2.05 / 2.08. Relay health is 200 and Chrome is online/current. No resource-pressure trigger was observed.
+- Overall hard cap remains ten. Only the live runtime target is seven.
+
+### Next operational focus
+
+Keep target seven; do not lower or raise it automatically. Continue the seven existing tasks (no new ingestion for these books). Resolve page/SEM packet warnings in-place without replaying accepted TEXT, especially the page-75 review for `e584…`, the GraphBundle/SEM issue for `151b…`, and the packet review for `4a762…`. Reconcile the Handbuch RKB status/task snapshot mismatch before counting it productive. The seven-window dispatch target is met; the seven-productive-book target remains open until health reports `productive_books=7` and individual RKB readbacks support it.
