@@ -558,3 +558,33 @@ Net production line budget and live release state will be recorded after the PR 
 - Итоговая область PR: `README.md`, `relay/queue.mjs`, `extension/page-driver.js`, `tests/book-continuity.test.mjs`, `tests/send-button.test.mjs`. Production source delta +36 net lines; documentation +7 net lines; tests +114 net lines.
 - Проверен прежний незакоммиченный checkpoint как работу предыдущих ChatGPT-окон: полезный recovery/cooldown сохранён и исправлен; ошибочная модель одного активного writer/одного списка книг снята; независимость `book_cycles` для двух задач восстановлена.
 - **Live rollout не выполнен:** Relay service всё ещё держит старый in-memory процесс из этого checkout; RKB `RKB_IMPORT_ACTIVITY_CONFIG=null`; Relay safe config не содержит activity URL / service credential ID / epoch. Ветка и PR — проверенный source state, не live throughput. Для подключения discovery требуется штатная owner-authorized credential rotation и включение существующего reader; обхода границы доступа не было, сервисы не перезапускались.
+
+
+## 12.7. PR #145 merged and Relay source deployed; live reader/tool-schema gates remain — 2026-12-22 11:06 UTC
+
+### Что действительно выполнено в этой сессии
+
+- Исправления независимой book concurrency из PR [#145](https://github.com/onedayonemasterpiece/chatgpt-mcp-launcher/pull/145) прошли Windows installer acceptance: workflow run `51028297036` завершился `success`; шаг Node regression tests — `success`. Reviews и inline review threads отсутствовали.
+- PR #145 смержен с проверкой ожидаемого head `b71adce58f0f53cd066d3357791d4c34f30b7a1e`; merge commit: `5a597de8676fe7e4703547e0baf5b287154f7f73`.
+- Существующий `tools/deploy-existing-relay.sh` выполнен из чистого checkout `/home/dev/projects/launcher-auto-resume-main-wt` на source SHA `b71adce58f0f53cd066d3357791d4c34f30b7a1e`. Preflight увидел **0 claimed jobs и 0 queued jobs**, поэтому рестарт был разрешён; queue-файл сохранён и создан backup. Скрипт подтвердил loopback health, авторизованный MCP tools/list и отказ без bearer. Deploy завершился exit 0.
+- После deploy live `chatgpt-launcher.service` active/running, PID `77175`, старт `11:05:25 UTC`, WorkingDirectory указывает на этот checkout. Это подтверждает, что исправленный Relay source теперь загружен процессом; предыдущий PID `1365` завершён.
+- Никакие уже завершённые книги или ручные действия пользователя не засчитываются как результат этой реализации. Этот deploy подтверждает исходный код Relay и его MCP-доступность, но не массовую производительность.
+
+### Что всё ещё не подключено
+
+1. **RKB activity watcher.** Последний safe-config read после рестарта показывает `LAUNCHER_RKB_ACTIVITY_URL`, `LAUNCHER_RKB_SERVICE_CREDENTIAL_ID` и `LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH` как отсутствующие. На стороне RKB `RKB_IMPORT_ACTIVITY_CONFIG=null`; `import_activity_reader.py` установлен, но его загруженная версия в процессе не наблюдаема. В RKB journal есть локальные GET 200 для `/internal/import/activity` в 11:03:07, однако журнал не идентифицирует вызывающий процесс; эти запросы **нельзя приписывать Relay**. После 10:40 в журнале Relay нет нового подтверждённого `rkb_books_discovered` или серии book starts.
+2. **Credential lifecycle — защищённая граница.** Документ RKB `docs/operations/import-activity-launcher.md` требует существующую техническую service identity `launcher-import-watch`, scope `{"operation":"import_activity","owner_person_id":"<existing-owner-UUID>"}`, private descriptor `RKB_IMPORT_ACTIVITY_CONFIG` на RKB и соответствующие URL/token/credential ID/epoch в защищённом Relay env. Исторический bearer отсутствует и не восстанавливается из digest. Новый токен не выпускался, старый не отзывался, private env/descriptor не изменялись. Не заменять эту процедуру самодельным токеном, owner OAuth или незащищённым каналом.
+3. **Схема ChatGPT plugin.** Live Relay tools/list найден (14 инструментов), но текущая подключённая схема `chatgpt_start` в ChatGPT всё ещё не объявляет аргумент `book`, хотя смерженный серверный schema его содержит. Plugin tool refresh не выполнен: точный settings URL/ID приложения не установлен, а доступный Browser read сообщил, что originating browser context отсутствует. Не выдумывать `plugin_<id>` URL. До refresh нельзя считать inventory discovery вызванным через штатный typed tool contract.
+4. **Chrome extension.** Устройство online, heartbeat текущий, `commands_enabled=true`, `runtime_integrity=ok`, но installed/active revision остаётся `c45bee26a7b683846bd3f0c2e4151b3b490dbff9`, тогда как source Relay — PR head `b71adce...`. Manifest `0.3.18`; scheduled updater сообщил `webexception_timeout`. Следовательно, изменение `extension/page-driver.js` из PR не установлено на клиентском Chrome и не должно считаться live.
+5. **Concurrency acceptance.** Серверный Relay поднят с default concurrency 10, но сейчас не доказаны ни пять одновременных независимых активных ingestion/chat, ни TEXT+SEM прирост у пяти книг. Health/CI/tool count/target_books сами по себе не являются throughput acceptance.
+
+### Следующая необходимая операция владельца
+
+Нужна штатная RKB-операция выпуска/ротации **отдельной read-only service identity** `launcher-import-watch` с уже существующим owner scope и private installation RKB descriptor + Relay bearer. Это не изменение кода и не задача для обхода безопасности: выпуск должен идти через существующий `personal_auth_cli service issue`/lifecycle и owner-only файлы, затем проверяются assigned-owner GET=200 и foreign-owner GET=403. Только после этого безопасно активировать watcher. Нужен также точный settings URL подключённого Launcher plugin, чтобы выполнить его штатный tools refresh; затем обновить установленное Chrome extension и подтвердить revision.
+
+### Acceptance после подключения
+
+- Два независимых теста credential scope: собственный ingestion GET=200; реальный foreign-owner ingestion GET=403.
+- Relay журнал показывает inventory discovery и отдельные durable starts с разными `ingestion_id`; одна книга не блокирует остальные.
+- Сначала доказаны **пять** одновременно работающих окон с отдельными chat IDs и TEXT+SEM progression; только затем ramp до десяти.
+- Для каждой книги подтверждены RKB cursor/readback, zero SEM backlog и authoritative `finalized/done`. Ручная работа в других окнах отдельно отчитывается и не приписывается Launcher или этой сессии.
