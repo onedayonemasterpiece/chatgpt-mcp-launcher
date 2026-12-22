@@ -509,3 +509,35 @@ Net production line budget and live release state will be recorded after the PR 
 - Штатная credential rotation/атомарное обновление private descriptor+Relay env было заблокировано security boundary до записи. Никаких новых credentials не выпускалось, старый credential не отзывался, private descriptor/secrets.env не менялись. Не обходить блокировку альтернативным write channel.
 - Из-за отсутствующего Relay bearer watcher нельзя считать подключённым, несмотря на отдельные GET 200 в RKB journal. Relay не перезапускать и полную схему не объявлять deployed, пока не будет штатного owner-authorized bearer rotation и проверок assigned-owner GET=200 / foreign-owner GET=403.
 
+## 12.4. Возврат независимой параллельности и fail-closed reasoning — 2026-12-22 09:49 UTC
+
+### Что было исправлено в текущем рабочем checkout Launcher
+
+Работа продолжена в уже используемом runtime checkout `/home/dev/projects/launcher-auto-resume-main-wt`, branch `chatgpt/serialize-rkb-book-discovery-20261222`, base HEAD `c45bee26a7b683846bd3f0c2e4151b3b490dbff9`. Предыдущие незакоммиченные изменения этой ветки были прочитаны и интегрированы; файлы не сбрасывались. Изменения пока находятся в worktree и не закоммичены/не развернуты.
+
+- `relay/queue.mjs`: default `BOOK_CONCURRENCY=10`, constructor принимает 0–10. Штатный `LAUNCHER_BOOK_CONCURRENCY` override в `relay/server.mjs` сохранён.
+- RKB inventory снова создаёт **отдельную durable `book_task` на каждый ingestion_id**, а не один последовательный список `books[]`. Заголовок обязателен. Повторный inventory не дублирует уже зарегистрированный ingestion.
+- После двух подтверждённых successor без TEXT+SEM роста книга не получает ложный терминальный `failed`. Существующие durable task, ingestion_id и checkpoint сохраняются; при свежем RKB `staged/continue_pages` задача исключается из активных слотов на существующее 60-минутное окно. Другая книга может занять освободившийся слот; после cooldown исходная книга автоматически возвращается в тот же поток. `processing/wait` под это правило не подпадает.
+- Legacy tasks, ранее помеченные именно `no_progress_after_two_replacements`, могут быть переактивированы на том же ingestion_id после подтверждённого часа тишины RKB и последней попытки. Иные терминальные ошибки этим изменением не сбрасываются.
+- Footer книжного prompt содержит ограниченные recovery-инструкции для accepted-page SEM `needs_review`, `native_source_stage_requires_review` и `native_source_packet_requires_review`, не разрешает replay всего пакета/принятых страниц/создание нового ingestion; требует проверить physical EOF/tail, archive receipt, SEM backlog, source research и authoritative `finalized/done`.
+- `extension/page-driver.js`: отсутствие UI control «Размышление» теперь блокирует prompt до Send/form submit; fail-open путь удалён.
+
+### Проверка
+
+- Полный `npm test`: **245 passed, 0 failed** (2026-12-22 09:48 UTC, около 8.2 s).
+- `tests/book-continuity.test.mjs`: **75 passed, 0 failed**; проверены отдельные durable задачи, discovery при уже активной книге, ёмкости 1/5/10, ожидание книги №11, освобождение слота, возврат того же ingestion после cooldown и legacy no-progress reactivation.
+- `tests/send-button.test.mjs`: **41 passed, 0 failed**; отсутствующий control «Размышление» оставляет текст черновиком и не вызывает ни Send click, ни form submit.
+- Изменённые рабочие файлы: `relay/queue.mjs`, `extension/page-driver.js`, `tests/book-continuity.test.mjs`, `tests/send-button.test.mjs`. Итоговый tracked workspace digest: `a30d93bc51df274ee3b87171bb22d797b9e70548aba242e9007be3f777922c22`.
+
+### Текущая live-граница (не считать deploy)
+
+- Host видит 2,774,638,592 bytes RAM (~2.77 GiB из конфигурации 3 GB), свободно около 1.27 GB на последнем probe; swap 4 GiB, свободно около 2.15 GiB.
+- `chatgpt-launcher.service` active, PID 1365, рабочая директория — этот checkout, но процесс стартовал в 09:31:45 UTC **до** внесённых правок. Restart не выполнялся; его in-memory код и установленный browser extension не подтверждают новые изменения.
+- Relay safe environment на последнем probe показывает `LAUNCHER_RKB_ACTIVITY_URL`, `LAUNCHER_RKB_SERVICE_CREDENTIAL_ID`, `LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH` как отсутствующие в зарегистрированном safe config.
+- RKB `regional-knowledge-base.service` active, PID 1364, NRestarts=0. `RKB_IMPORT_ACTIVITY_CONFIG=null`; файл `import_activity_reader.py` установлен, но его загрузка в действующий процесс не подтверждена.
+- Ранее задокументированная owner-authorized bearer rotation остаётся защищённой границей. Никакой токен не выпускался, не восстанавливался и не записывался; обходной канал не использовался. До штатной rotation и проверки owner GET=200 / foreign-owner GET=403 automatic inventory/liveness watcher не считать подключённым.
+- Пять/десять живых окон, прирост TEXT+SEM и конечный RKB readback этим unit-тестированием не доказаны. Не называть десять unit slots приёмкой массового импорта.
+
+### Следующий безопасный шаг
+
+Продолжить owner-authorized настройку уже существующего activity-reader credential через штатный механизм. После успешной проверки owner scope — в безопасный момент обновить private Relay env, применить/перезапустить Relay из этого checkout, обновить MCP tool schema и browser extension штатными механизмами, затем проверить live health и фактическую работу пяти независимых книг прежде чем подтверждать throughput на десяти. Не перезапускать RKB, пока в нём выполняются native/page operations.
