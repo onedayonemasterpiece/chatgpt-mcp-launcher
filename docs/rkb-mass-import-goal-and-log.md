@@ -627,3 +627,37 @@ Thus four distinct book-task/chat contexts were observed. This is proof of autom
 ### Next work
 
 Continue the same four existing chats/tasks. For 0881f6eb verify status refresh after the accepted page 109 readback and then continue from the authoritative next unaccepted page without replay. For e4d3f6fa inspect job 40139738 and verify the accepted cover/source-research continuation before proceeding to page 1. For 20c5f042 inspect the exact masked materializer failure via the same running chat and repair only the rejected packet, without resending accepted pages. Refresh the installed extension and verify reasoning-control detection. Keep five-slot limit until the live productive counter reaches five; only then move to ten.
+
+## 12.9. Chrome extension updated; same four task contexts now have concrete packet repairs — 2026-12-22 11:23 UTC
+
+### Extension deployment is now live
+
+The scheduled updater finished successfully at 11:20:11 UTC. Current desktop device receipt:
+
+- installed_revision = active_revision = revision = 5a597de8676fe7e4703547e0baf5b287154f7f73
+- updater_state = updated; updater_trigger = scheduled; updater_error = null
+- runtime_integrity = ok; commands_enabled = true; device online = true
+- new successor 455a3ac4-761a-4988-afab-3b8520d4927a was sent to chat 6b2a5d9d-7128-83eb-af6a-ce3e257fdf95; delivery message confirms reasoning mode enabled and verified.
+
+Thus the installed extension now runs the same merged revision as the deployed Relay. The earlier stale-extension/old-driver caveat is closed for subsequent starts; it remains relevant only to interpreting the first receipt before the update.
+
+### Same four ingestion/task contexts — no duplicate books
+
+1. 0881f6eb-d28b-40b1-8030-b878797d53fc / task ea56eca2-b338-4ff6-9a57-af42379133f2. A new successor job 455a3ac4-761a-4988-afab-3b8520d4927a was sent at 11:22:45 UTC with verified reasoning. Its first report says it is correcting the exact page-109 chunk-coverage rejection. RKB readback already shows page 109 accepted with six paragraph/section chunks and a separate footnote chunk, including all fourteen headings/marginalia/section/footnote regions; RKB status still carries an older missing_chunk_coverage warning and the task snapshot still has 111/113 complete, 2 SEM pending. Do not mark the warning cleared until a new authoritative status/SEM readback confirms it.
+2. e4d3f6fa-e4d8-4953-9511-c8c49bc689c7. The first page cover_0 and then additional pages were accepted; RKB cursor advanced to 4. At 11:23 the native command status changed to processing/wait with exact apply pending. Do not resend the packet while the durable outcome is pending. The source research warning is still present while the import continues.
+3. 20c5f042-c8ff-4061-838c-37b3d695d462 / task 191d0ca3-f91c-4751-a1a8-a6778d5e3386. Automatic successor job b2c38e45-dfc1-4694-997f-7859dd30ac29 was sent to chat 6b2a5c6f-eb74-83eb-9f2f-71d5955f005a at 11:17:41 UTC with verified reasoning. Model inspected physical page 105; its first stage was rejected before write because one entity evidence item contained a malformed page_id UUID. The model reports it corrected the UUID and is retrying only the unaccepted page. RKB remains cursor104 until new authoritative accepted_page/readback. This task has two prior no-progress successors and is subject to the existing one-hour cooldown after the current attempt; it must not be counted as productive until a new TEXT+SEM page is accepted.
+4. e58451fe-893f-49ad-9e18-080a9339c700 / task 94526144-c93e-4cb5-bf2f-4e68c188617c. Existing automatic successor job f9158f18-d42f-4d37-918b-2b4d0066de30 continues in chat 6b2a5bba-ac7c-83eb-8f31-1bfa6e0fd2b8. Its model report identified the native schema causes for the next rejected packet: each source region needs bbox and unique reading_order, and every narrative block needs exact start/end/evidence_indexes. It is repairing the same ingestion from cursor40; current RKB status remains 40 TEXT+SEM complete, zero SEM pending, archive verified.
+
+### Current truthful throughput measure
+
+Live Relay health after the extension update continues to report target_books=5 and productive_books=2 (8-minute window). Four distinct task/chat contexts are active or being continued, but only two satisfy the live recent TEXT+SEM production counter. Do not say that the five-book gate is met. Keep LAUNCHER_BOOK_CONCURRENCY=5 and do not ramp to ten.
+
+The first three discovery starts and the fourth pre-existing e584 continuation are automatic Relay actions; earlier completed 203c and aea88 tasks are not new parallel throughput for this session and are not credited here.
+
+### Remaining acceptance
+
+- Wait for exact durable outcome of the e4d3 stage; never retry a pending exact operation.
+- Confirm page-109 SEM state/cursor for 0881 after successor 455a; if status remains rejected, correct the same page's missing regions without replaying accepted TEXT.
+- Confirm page105 accepted TEXT+SEM for 20c5 after UUID correction; otherwise keep its task under cooldown and do not repeatedly spawn successors.
+- Confirm the next page after cursor40 for e584 after schema repair.
+- Require five simultaneously productive independent tasks, each with a fresh completed TEXT+SEM page, before changing the existing runtime limit from five to ten.
