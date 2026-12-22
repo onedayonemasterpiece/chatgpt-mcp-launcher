@@ -550,3 +550,11 @@ Net production line budget and live release state will be recorded after the PR 
 - Инцидентный контекст зарегистрирован: `inc_2c3bede0143a3935f1a5bc9c`, sev3; связан с открытым stale-chat handoff incident `inc_afece57a36182dee23a93567`, но не смешивает разные root causes.
 - Исходники остаются в текущей рабочей ветке `chatgpt/serialize-rkb-book-discovery-20261222`, base `c45bee26a7b683846bd3f0c2e4151b3b490dbff9`; изменены README, Relay queue, browser page-driver и два соответствующих тестовых файла. Последний tracked workspace digest перед staging: `0e4bdcea9afd26d7f61019d20040da6b0c856b872c1aab2e0d2f512626d7d454`.
 - Runtime boundary без изменений: исходный Relay процесс и browser extension ещё не обновлены; RKB activity reader config и Relay service bearer остаются неактивными/отсутствующими в safe config. Никакого deploy или live five/ten-book throughput claim не сделано.
+
+## 12.6. Source implementation committed and PR opened — 2026-12-22 09:59 UTC
+
+- Реализация закреплена отдельным коммитом `b71adce58f0f53cd066d3357791d4c34f30b7a1e` в ветке `chatgpt/serialize-rkb-book-discovery-20261222`; открыт PR [#145](https://github.com/onedayonemasterpiece/chatgpt-mcp-launcher/pull/145) к `main`. PR открыт, не смержен и не развернут.
+- Финальный полный `npm test` после всех изменений, включая восстановленный migration test для независимых book_cycles: **245 passed, 0 failed**.
+- Итоговая область PR: `README.md`, `relay/queue.mjs`, `extension/page-driver.js`, `tests/book-continuity.test.mjs`, `tests/send-button.test.mjs`. Production source delta +36 net lines; documentation +7 net lines; tests +114 net lines.
+- Проверен прежний незакоммиченный checkpoint как работу предыдущих ChatGPT-окон: полезный recovery/cooldown сохранён и исправлен; ошибочная модель одного активного writer/одного списка книг снята; независимость `book_cycles` для двух задач восстановлена.
+- **Live rollout не выполнен:** Relay service всё ещё держит старый in-memory процесс из этого checkout; RKB `RKB_IMPORT_ACTIVITY_CONFIG=null`; Relay safe config не содержит activity URL / service credential ID / epoch. Ветка и PR — проверенный source state, не live throughput. Для подключения discovery требуется штатная owner-authorized credential rotation и включение существующего reader; обхода границы доступа не было, сервисы не перезапускались.
