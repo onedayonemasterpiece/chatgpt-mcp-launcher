@@ -236,7 +236,7 @@
   }
   async function enableReasoning(input) {
     const found=reasoningToggle(input);
-    if(found.missing) return {ok:true,missing:true};
+    if(found.missing) return {ok:false,message:'The «Размышление» control was not found in this composer'};
     if(found.blocked) return {ok:false,message:found.blocked};
     const {control,label}=found;
     let enabled=reasoningEnabledState(control,label);
