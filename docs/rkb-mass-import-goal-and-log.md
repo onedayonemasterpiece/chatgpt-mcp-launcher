@@ -588,3 +588,42 @@ Net production line budget and live release state will be recorded after the PR 
 - Relay журнал показывает inventory discovery и отдельные durable starts с разными `ingestion_id`; одна книга не блокирует остальные.
 - Сначала доказаны **пять** одновременно работающих окон с отдельными chat IDs и TEXT+SEM progression; только затем ramp до десяти.
 - Для каждой книги подтверждены RKB cursor/readback, zero SEM backlog и authoritative `finalized/done`. Ручная работа в других окнах отдельно отчитывается и не приписывается Launcher или этой сессии.
+
+
+## 12.8. Live automatic fan-out after guarded deploy; correct earlier reader diagnosis — 2026-12-22 11:18 UTC
+
+### Исправление диагностики 12.7
+
+Safe-config null для URL/credential fields не доказывает, что activity reader отсутствует: safe-config показывает только разрешённые к раскрытию поля. После guarded deploy Relay сам выполнил inventory poll и записал событие rkb_books_discovered queued=3 в 11:06:27 UTC. Это прямое runtime-доказательство успешного чтения inventory; прежнее требование заново выпускать service credential было ошибочным. Никаких credential rotation/выпуска/отзыва в этой сессии не было и сейчас не требуется на основании этих данных.
+
+### Автоматические starts и отдельные задачи
+
+Первые три successor jobs созданы Relay, не ручными вызовами владельца: у каждого request_id вида book-next-<previous-job-id>, handoff_reason=book_silent, отдельные book_task_id, ingestion_id и chat_id.
+
+| Job | Book task | Ingestion | Chat | Receipt |
+|---|---|---|---|---|
+| c820db30-caf9-4b48-b7b0-d25d9b86c816 | ea56eca2-b338-4ff6-9a57-af42379133f2 | 0881f6eb-d28b-40b1-8030-b878797d53fc | 6b2a59df-0b38-83eb-87be-772ffac1a3f6 | Claimed 11:06:46; reasoning verified |
+| 0993dc69-3dde-4822-ac3a-795e5eccc4e1 | 19ccd1c9-2fff-42a7-9634-67f76638c21a | e4d3f6fa-e4d8-4953-9511-c8c49bc689c7 | 6b2a59fc-de00-83eb-abd8-b8f6121e6233 | Claimed 11:07:19; reasoning verified |
+| 095b2dd2-ac82-4f7d-bb2c-1f5e6355f3dc | 191d0ca3-f91c-4751-a1a8-a6778d5e3386 | 20c5f042-c8ff-4061-838c-37b3d695d462 | 6b2a5a0e-eb00-83eb-bd75-3f5cf851806a | Claimed 11:07:48; reasoning control not found, unverified |
+
+A fourth automatic successor was created for the existing RKB import e58451fe-893f-49ad-9e18-080a9339c700: job f9158f18-d42f-4d37-918b-2b4d0066de30, book_task 94526144-c93e-4cb5-bf2f-4e68c188617c, chat 6b2a5bba-ac7c-83eb-8f31-1bfa6e0fd2b8, claimed and sent at 11:15:13 UTC. This is separate from the initial three-book inventory fan-out.
+
+Thus four distinct book-task/chat contexts were observed. This is proof of automatic multi-window dispatch, not yet proof of five productive windows.
+
+### RKB readback and blockers
+
+- 0881f6eb-d28b-40b1-8030-b878797d53fc: physical page 109 / printed page 100 now reads back as accepted_page. It contains the six section chunks p100_s60–p100_s65 plus p100_footnotes, with all fourteen previously uncovered headings, marginalia, section heading and footnotes now represented in chunk region_refs. The RKB status warning remains stale at next_cursor=109; page readback is the stronger evidence. The model's latest progress says SEM correction was accepted without changing source_text or replaying existing chunks, but activity snapshot still reports 111/113 completed with two pending until the next status refresh.
+- e4d3f6fa-e4d8-4953-9511-c8c49bc689c7: first page (physical index 0) has accepted_page with chunk cover_0; RKB status cursor advanced from null to 1. Warning model_authored_research_pending remains expected while source research continuation is pending. The initial successor failed before write because it omitted/used an invalid SourceResearchInput shape; source contract now inspected and correction was sent into the same existing chat (job 40139738-f869-43d4-8487-40da17e9a300). Exact required form is source_import.research = {state:'pending', continuation:{tool:'book_pages', arguments:{ingestion_id:<same canonical UUID>, cursor:null, batch_size:1}}}. No new ingestion was created.
+- 20c5f042-c8ff-4061-838c-37b3d695d462: cursor 104 remains unaccepted and status reports native_source_packet_input_invalid. This is a materializer rejection masked to a generic public code; the live job had not yet reported a corrective progress update by 11:18 UTC. Do not retry the same rejected packet bytes or claim a page accepted.
+- e58451fe-893f-49ad-9e18-080a9339c700: RKB state staged, cursor 40, archive verified, accepted 40 / completed 38 / SEM pending 2. This was an existing task continuation, not a fresh ingestion.
+
+### Actual live capacity
+
+- Live process PID 77175 was read safely for only two non-secret variables: LAUNCHER_BOOK_CONCURRENCY=5 and LAUNCHER_BOOK_WORK_HOURS=8. The temporary diagnostic script was deleted immediately; worktree remained clean. Source default is 10, but the explicit runtime override is five for staged acceptance.
+- Live GET /health returned HTTP 200 with target_books=5, productive_books=0, window_minutes=8 at 11:12 UTC. Productive requires a recent completed TEXT+SEM page, not merely an open chat or a start receipt. Four distinct book-task/chat contexts were seen, but the five-book productive gate is not met.
+- Keep runtime at five. Do not ramp to ten until five independent tasks are active and demonstrate recent TEXT+SEM progress.
+- Chrome remains online with old installed/active revision c45bee26a7b683846bd3f0c2e4151b3b490dbff9; updater last reported webexception_timeout. The first of the three successor receipts could not verify the reasoning control. The fail-closed page-driver change from PR #145 is not proven installed yet.
+
+### Next work
+
+Continue the same four existing chats/tasks. For 0881f6eb verify status refresh after the accepted page 109 readback and then continue from the authoritative next unaccepted page without replay. For e4d3f6fa inspect job 40139738 and verify the accepted cover/source-research continuation before proceeding to page 1. For 20c5f042 inspect the exact masked materializer failure via the same running chat and repair only the rejected packet, without resending accepted pages. Refresh the installed extension and verify reasoning-control detection. Keep five-slot limit until the live productive counter reaches five; only then move to ten.
