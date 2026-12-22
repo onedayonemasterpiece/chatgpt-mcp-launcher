@@ -8,7 +8,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
                   noForm=false,delayedButtonPolls=0,draft='',href='https://chatgpt.com/',
                   transientUrls=[],answeringPolls=0,enterDelivers=false,reformat=t=>t,pasteAtStart=false,
                   commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false,
-                  reasoning=undefined,reasoningSemantic=true,reasoningVisual=true,
+                  reasoning='on',reasoningSemantic=true,reasoningVisual=true,
                   reasoningSpaceActivates=true,reasoningClickActivates=true,reasoningDepth=0,
                   reasoningDuplicateLabels=1,reasoningDistinctControls=false}={}) {
  // Each read of a transient address counts as time passing; the final one stays.
@@ -51,7 +51,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
  const form={isConnected:true,
    contains:b=>b===editor||b===button||b===reasoningButton||b===reasoningButton2||reasoningLabels.includes(b)||(ambiguous&&b===other),
    querySelectorAll:q=>q==='[contenteditable="true"],textarea'?[editor]:
-     q==='span'&&reasoning!==undefined?reasoningLabels:
+     q==='span'&&reasoning!==undefined&&reasoning!==null?reasoningLabels:
      q==='button[type="submit"]'&&!noButton?[button]:[],
    requestSubmit:()=>{state.nativeSubmits++;if(nativeSubmits)delivered();}};
  let editorParent=form;
@@ -195,6 +195,18 @@ test('one click fallback is used only when Space does not activate the focused c
  assert.equal(f.state.reasoningKeyups,1);
  assert.equal(f.state.reasoningClicks,1);
  assert.equal(f.state.clicks,1,'the prompt is submitted once after the toggle is verified');
+});
+
+test('a missing reasoning toggle blocks the prompt before Send or form submission',async()=>{
+ const f=fixture({reasoning:null});
+ const prompt='do not send without verified reasoning mode';
+ const result=await f.run({action:'start',prompt,effort:'auto'});
+ assert.equal(result.status,'blocked',JSON.stringify(result));
+ assert.match(result.message,/«Размышление» control was not found/i);
+ assert.equal(f.state.clicks,0);
+ assert.equal(f.state.nativeSubmits,0);
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
+ assert.equal(f.editor.innerText,prompt,'the prompt remains an unsent draft');
 });
 
 test('unknown reasoning toggle state blocks sending instead of guessing',async()=>{

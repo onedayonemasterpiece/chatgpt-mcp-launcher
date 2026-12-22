@@ -15,7 +15,7 @@ const PLUGIN_URL = /^https:\/\/chatgpt\.com\/settings\/plugins-settings\/plugin_
 const JOB_HISTORY_TARGET = 500;
 const MAX_PROMPT = 30_000;
 const MAX_CONTINUATIONS = 5;
-const BOOK_CONCURRENCY = 4;
+const BOOK_CONCURRENCY = 10;
 const BOOK_WORK_MS = 8 * 60 * 60_000;
 const BOOK_REST_MS = 60 * 60_000;
 const BOOK_SILENCE_MS = 8 * 60_000;
@@ -94,6 +94,9 @@ const BOOK_FOOTER = ' Импортируй книгу по инструкция�
   'для каждой принятой страницы должна завершиться SEM-семантика. Продолжай status/continue до авторитетного RKB state=finalized и next_action=done; '+
   'не объявляй книгу завершённой при staged, processing/wait или semantic_pending_pages>0. При processing/wait проверяй status не чаще раза в 30–60 секунд. '+
   'Для эффективности запрашивай book_pages(batch_size=4) и объединяй в один bounded stage пакет до четырёх страниц, только когда их можно надёжно вычитать и согласованно разобрать; для сложной вёрстки, таблиц, иллюстраций, сносок или большого объёма фактов уменьши пакет до 1–2 страниц. Реальный renderer может вернуть меньше запрошенного: обрабатывай только реально выданные страницы. Никогда не сокращай исходный текст, не пропускай детали и не включай непросмотренные страницы ради размера пакета. '+
+  'Если status возвращает needs_review на принятую страницу, используй поддержанный SEM semantic-correction путь для этой страницы: сохрани source_text, identity, принятый cursor и уже опубликованные chunks; добавь только недостающую семантику. '+
+  'При native_source_stage_requires_review исправляй только указанные stage regions, точные p10 spans и chunk refs из диагностики; при native_source_packet_requires_review разбери диагностику и исправь только отклонённую часть того же пакета. Не переотправляй весь пакет, не перечитывай и не переимпортируй принятые страницы, не создавай новый ingestion. '+
+  'Перед finalize проверь физический EOF/хвост источника, полноту исходного архива/receipt и нулевой SEM backlog; затем выполни требуемый source research и authoritative finalize. Только state=finalized + next_action=done означает завершение. '+
   'Если OpenAI явно отклонил вызов book_ingest клиентской проверкой безопасности, вызови '+
   'chatgpt_report(status=blocked, failure_kind=client_safety_rejection, summary=точный текст отказа; '+
   'без поля failure_kind начни summary с "failure_kind=client_safety_rejection. "). Ходы в Slack не публикуй.';
@@ -201,7 +204,7 @@ export class FileQueue {
   // silenceMs: no report from the agent for this long after started/progress
   // means "unconfirmed"; confirmMs: the same for a sent prompt never confirmed.
   constructor(file, devices, {now=()=>Date.now(),random=Math.random,silenceMs=30*60_000,confirmMs=10*60_000,seal=null,bookConcurrency=BOOK_CONCURRENCY,bookWorkMs=BOOK_WORK_MS}={}) {
-    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>5)throw Error('book concurrency must be0–5');
+    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>10)throw Error('book concurrency must be0–10');
     this.bookConcurrency=bookConcurrency;
     this.file = file;
     this.devices = devices;
@@ -246,6 +249,12 @@ export class FileQueue {
       now-Date.parse(activity.checked_at||'')<=7*60_000&&Number.isFinite(last)&&
       now-last>=BOOK_SILENCE_MS&&now-Date.parse(job.model_last_report_at||job.model_started_at||
         (job.status==='sent'?job.reported_at:null)||job.claimed_at||job.created_at)>=BOOK_SILENCE_MS;
+  }
+  #bookYielded(task,now) {
+    if((task.no_progress_new_chats||0)<2)return false;
+    const lastReplacement=Date.parse(task.last_replacement_at||'');
+    return Number.isFinite(lastReplacement)&&now-lastReplacement<BOOK_DISCOVERY_SILENCE_MS&&
+      task.activity?.state==='staged'&&task.activity?.next_action==='continue_pages';
   }
   #advanceBookRest(now) {
     let changed=false;
@@ -943,12 +952,17 @@ export class FileQueue {
     });
   }
 
-  // One source of truth: the read-only RKB import-activity snapshot.
+  // One RKB ingestion gets one durable book_task and one independent slot.
+  // Legacy no-progress failures are reactivated in place after the existing
+  // discovery-idle window; accepted pages remain in the original ingestion.
   async discoverBooks(inventory) {
     return this.#run(async()=>{
       if(!inventory||!Array.isArray(inventory.books))
         throw Error('Invalid RKB import activity inventory');
       const expected={processing:'wait',staged:'continue_pages',finalized:'done',failed:'blocker'};
+      const retryable=new Map(this.#state.book_tasks.filter(task=>
+        task.state==='failed'&&task.terminal_reason==='no_progress_after_two_replacements')
+        .map(task=>[task.books[task.index]?.ingestion_id,task]).filter(([id])=>id));
       const known=new Set(this.#state.book_tasks.flatMap(task=>
         task.books.map(book=>book.ingestion_id)));
       const candidates=[];
@@ -960,17 +974,40 @@ export class FileQueue {
           throw Error('Invalid state/next_action pair in RKB activity inventory');
         if(item.last_operation_at!==null&&item.last_operation_at!==undefined&&!safeDate(item.last_operation_at))
           throw Error('Invalid last_operation_at in RKB activity inventory');
-        if(known.has(item.ingestion_id)||item.state!=='staged'||
+        const legacy=retryable.get(item.ingestion_id);
+        if((known.has(item.ingestion_id)&&!legacy)||item.state!=='staged'||
           item.next_action!=='continue_pages') continue;
         const stamp=safeDate(item.last_operation_at);
         if(!stamp||this.now()-Date.parse(stamp)<BOOK_DISCOVERY_SILENCE_MS) continue;
         if(typeof item.title!=='string'||!item.title.trim())continue;
-        const selector={ingestion_id:item.ingestion_id,title:item.title.trim().slice(0,300)};
-        candidates.push(selector);
+        if(legacy) {
+          const lastJob=this.#state.jobs.find(job=>job.id===legacy.job_id)||
+            this.#state.request_receipts.find(receipt=>receipt.job.id===legacy.job_id)?.job;
+          const lastAttempt=safeDate(legacy.last_replacement_at)||safeDate(lastJob?.created_at);
+          if(!lastAttempt||this.now()-Math.max(Date.parse(lastAttempt),Date.parse(stamp))<
+            BOOK_DISCOVERY_SILENCE_MS) continue;
+        }
+        candidates.push({ingestion_id:item.ingestion_id,title:item.title.trim().slice(0,300)});
         known.add(item.ingestion_id);
       }
-      const jobs=[];
+      const jobIds=[];
+      let queued=0;
       for(const book of candidates) {
+        const legacy=retryable.get(book.ingestion_id);
+        if(legacy) {
+          legacy.state='active';
+          legacy.terminal_reason=null;
+          legacy.terminal_summary=null;
+          legacy.activity=null;
+          legacy.no_progress_new_chats=0;
+          legacy.no_progress_alert_id=null;
+          legacy.no_progress_notified_id=null;
+          legacy.last_replacement_at=null;
+          legacy.last_enqueue_error=null;
+          legacy.books[legacy.index].title=book.title;
+          queued++;
+          continue;
+        }
         try {
           const job=await this.#enqueue({
             action:'start',
@@ -979,16 +1016,17 @@ export class FileQueue {
             device_id:'desktop',
             request_id:'rkb-auto-resume-'+book.ingestion_id,
             book:{books:[book],continuation_prompt:
-              'Продолжай полный импорт существующей книги RKB. Сначала book_ingest(status); принятые страницы не повторяй.'},
+              'Продолжай полный импорт этой книги до RKB finalized/done. Сначала book_ingest(status); принятые страницы не повторяй.'},
             [BOOK_INTERNAL]:true
           });
-          jobs.push(job.job_id);
+          jobIds.push(job.job_id);
+          queued++;
         } catch(error) {
           console.error('RKB book discovery enqueue',error?.message);
         }
       }
-      if(jobs.length) await this.#save();
-      return {queued:jobs.length,job_ids:jobs};
+      if(queued)await this.#save();
+      return {queued,job_ids:jobIds};
     });
   }
 
@@ -1067,12 +1105,15 @@ export class FileQueue {
     });
   }
   activeBooks() {
-    return this.#state.book_tasks.filter(t=>t.state==='active').slice(0,this.bookConcurrency)
-      .map(t=>({book_task_id:t.id,ingestion_id:t.books[t.index].ingestion_id}));
+    const now=this.now();
+    return this.#state.book_tasks.filter(task=>task.state==='active'&&!this.#bookYielded(task,now))
+      .slice(0,this.bookConcurrency)
+      .map(task=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id}));
   }
   bookPower() {
     const now=this.now();
-    const productive=this.#state.book_tasks.filter(t=>t.state==='active'&&!this.#bookPaused(t.id,now)&&
+    const activeIds=new Set(this.activeBooks().map(book=>book.book_task_id));
+    const productive=this.#state.book_tasks.filter(t=>activeIds.has(t.id)&&
       ['staged','processing'].includes(t.activity?.state)&&t.activity.completed_pages>0&&
       now-Date.parse(t.activity.checked_at||'')<=7*60_000&&
       now-Date.parse(t.activity?.last_completed_page_at||'')<BOOK_SILENCE_MS);
@@ -1179,8 +1220,9 @@ export class FileQueue {
   }
   async #driveBooks(now) {
     let changed=false;
+    const activeIds=new Set(this.activeBooks().map(book=>book.book_task_id));
     for(const task of this.#state.book_tasks) {
-      if(task.state!=='active')continue;
+      if(task.state!=='active'||!activeIds.has(task.id))continue;
       const jobs=[...this.#state.request_receipts.map(r=>r.job),...this.#state.jobs].filter(j=>j.book_task_id===task.id&&
         ['start','continue'].includes(j.action)).sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at));
       const job=jobs.at(-1);
@@ -1262,20 +1304,15 @@ export class FileQueue {
       const silent=unsent||(stale&&!finished)||retry||
         (job.status==='expired'&&job.message==='Book rest'&&job.action==='start'&&!job.chat_url);
       if(silent&&!finished&&(task.no_progress_new_chats||0)>=2) {
-        const reason='no_progress_after_two_replacements';
-        const accepted=Number.isInteger(activity?.accepted_pages)?activity.accepted_pages:'unknown';
-        const completed=Number.isInteger(activity?.completed_pages)?activity.completed_pages:'unknown';
-        const total=Number.isInteger(activity?.total_pages)?activity.total_pages:'unknown';
-        const semanticPending=Number.isInteger(activity?.semantic_pending_pages)?activity.semantic_pending_pages:'unknown';
-        const summary='Stopped before a third replacement chat: two confirmed automatic replacement chats produced no new TEXT+SEM-complete page. '+
-          'RKB snapshot: completed '+completed+'/'+total+' pages; TEXT accepted '+accepted+'; SEM pending '+semanticPending+'. '+
-          'The ingestion remains unfinished in RKB and requires diagnosis; automatic retries are disabled for this task.';
-        task.state='failed';task.terminal_reason=reason;task.terminal_summary=summary;
-        job.book_failure_reason=reason;
-        console.log(JSON.stringify({event:'book_failure',book_task_id:task.id,job_id:job.id,
-          ingestion_id:task.books[task.index].ingestion_id,reason,completed_pages:completed,total_pages:total,
-          accepted_pages:accepted,semantic_pending_pages:semanticPending}));
-        changed=true;continue;
+        // Two empty successor chats are a signal to cool down, not proof that
+        // the RKB ingestion failed. Keep the durable task discoverable and
+        // allow one more attempt after the existing 60-minute discovery window.
+        const lastReplacement=Date.parse(task.last_replacement_at||job.created_at);
+        if(Number.isFinite(lastReplacement)&&now-lastReplacement<BOOK_DISCOVERY_SILENCE_MS)continue;
+        task.no_progress_new_chats=0;
+        task.no_progress_alert_id=null;
+        task.no_progress_notified_id=null;
+        changed=true;
       }
       const url=job.result_chat_url||(job.delivery_action==='start'?null:job.chat_url);
       if(this.#bookPaused(task.id,now))continue;
