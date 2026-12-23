@@ -371,7 +371,9 @@ test('pruned completed job leaves a durable request_id receipt across restarts',
   const r=new FileQueue(file,{desktop:TOKEN});
   await r.initialize();
   assert.equal((await r.enqueue({action:'start',prompt:'unrelated new request'})).status,'queued');
-  assert.equal(r.status(original.id),null,'old completed job was correctly removed from bounded active queue');
+  const archivedStatus=r.status(original.id);
+  assert.equal(archivedStatus.archived,true,'old completed job remains addressable through its compact receipt');
+  assert.equal(archivedStatus.status,'sent');
   const replay=await r.enqueue({action:'start',prompt:'Do not send twice',request_id:'lost-ack'});
   assert.equal(replay.id,original.id,'same request must not cause a second Chrome send');
   assert.equal(replay.archived,true);
