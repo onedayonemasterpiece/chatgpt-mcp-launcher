@@ -80,3 +80,13 @@ Subscribing verifies the callback with a signed challenge. Events are signed wit
 **Window state instead of screenshots.** A `blocked` or `needs_review` job carries `page_state` (also in `job_update`): `url_kind`, `composer` (present/missing/ambiguous), `composer_text` (empty/our_prompt/other_draft), `answering`, `connection_lost`, `user_messages`, `assistant_messages`. Plain fields only, no page text; no screenshot permission is needed.
 
 **Do not depend on ChatGPT's markup (22 October 2026).** A live probe found 5652 elements with only two `data-testid` values (header only) and no message markers at all; the markup changes and cannot be relied on (owner: it likely changes on purpose). So "is the agent still answering" now comes from the launcher's own state: a continue is refused while a prompt to that chat is queued/claimed or while its agent last reported `started`/`progress` (until it reports done/failed/blocked or goes silent → `unconfirmed`). Results come from `chatgpt_report`; `chatgpt_read_reply` is an unreliable fallback that says so when the page text cannot be read. The normal send path still uses only the composer, labeled Send button and Enter. The opt-in read-only reconciliation inspects recognized rendered user/assistant turns; if ChatGPT exposes no reliable turn structure, page execution remains unconfirmed.
+
+## Persistent project goals (23 December 2026)
+
+A project goal is separate from the optional multi-agent coordination reminder:
+
+- `chatgpt_goal_set(goal_id, goal_ref, interval_minutes, lanes)` stores a durable goal in the existing Relay queue file. It starts a NEW chat immediately for each lane, then the existing minute tick starts another NEW chat when that lane's interval is due. Default cadence is 30 minutes.
+- The project file referenced by `goal_ref` is the source of truth. Each window reads the current project checkpoint and recomputes its next unfinished work; the Relay does not wait for, count, lock, or gate on other windows.
+- `chatgpt_report(status="done")` completes one window only. `goal_done=true` marks its lane complete. The overall goal becomes done only after every configured lane has reported completion.
+- Once a successor chat has a confirmed real URL, the Relay queues closure of earlier chats in that goal lane. It uses the existing safe `close` action: tabs still generating or holding an unsent draft remain open and are retried later. Ordinary start/continue jobs do not close predecessor tabs.
+- `chatgpt_goal_status(goal_id?)` reads the persisted goal and lane checkpoints. No second timer, service, database, queue, browser probe loop, or active-window lock is introduced.
