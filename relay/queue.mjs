@@ -966,8 +966,17 @@ export class FileQueue {
       if(!goal.enabled||goal.state!=='active')continue;
       for(const lane of goal.lanes) {
         if(lane.done_at)continue;
+        const prior=[...this.#state.request_receipts.map(receipt=>receipt.job),...this.#state.jobs]
+          .filter(job=>job.goal_id===goal.goal_id&&job.goal_lane_id===lane.id&&
+            (job.action==='start'||job.action==='continue'))
+          .sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)).at(-1);
+        if(prior) {
+          const settled=prior.model_status==='done'||prior.model_status==='failed'||
+            (!prior.model_status&&['expired','failed','blocked'].includes(prior.status));
+          if(!settled)continue;
+        }
         const due=Date.parse(lane.next_launch_at||'');
-        if(Number.isFinite(due)&&due>now)continue;
+        if(prior?.model_status!=='done'&&Number.isFinite(due)&&due>now)continue;
         const sequence=(lane.run_count||0)+1;
         try {
           const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
@@ -976,7 +985,7 @@ export class FileQueue {
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
           lane.last_started_at=iso(now);
-          lane.next_launch_at=iso(now+goal.interval_minutes*60_000);
+          lane.next_launch_at=null;
           lane.last_enqueue_error=null;
         } catch(err) {
           lane.last_enqueue_error=String(err?.message||err).slice(0,500);
@@ -1534,6 +1543,14 @@ export class FileQueue {
         if(goal.lanes.length&&goal.lanes.every(item=>item.done_at)) {
           goal.state='done';goal.enabled=false;goal.done_at||=now;
         }
+      } else if(data.status==='done'||data.status==='failed') {
+        goal=this.#state.goals.find(item=>item.goal_id===job.goal_id);
+        const lane=goal?.lanes.find(item=>item.id===job.goal_lane_id);
+        if(goal?.state==='active'&&lane&&!lane.done_at) {
+          lane.next_launch_at=data.status==='done'?now:iso(this.now()+goal.interval_minutes*60_000);
+          goal.updated_at=now;
+          if(data.status==='done') await this.#driveGoals(this.now());
+        }
       }
       if(!ongoing) this.#notifyJob(job,'model|'+(job.model_episode||0));
       await this.#save();
@@ -1545,7 +1562,9 @@ export class FileQueue {
     const now=this.now();
     const restChanged=this.#advanceBookRest(now);
     if(this.#expire(now)||restChanged) void this.#run(()=>this.#save());
-    return this.#public(this.#state.jobs.find(j=>j.id===jobId));
+    const job=this.#state.jobs.find(j=>j.id===jobId)||
+      this.#state.request_receipts.find(receipt=>receipt.job?.id===jobId)?.job;
+    return this.#public(job);
   }
   // Gives every job that has waited too long a final, unambiguous status.
   #expire(now=this.now()) {
@@ -1565,6 +1584,14 @@ export class FileQueue {
         Object.assign(job,{status:sends?'needs_review':'failed',timed_out:true,reported_at:at,
           message:sends ? 'Chrome did not report back within 15 minutes; the prompt may or may not have been sent' :
             'Chrome did not report back within 15 minutes; nothing was sent, repeating is safe'});
+      }
+      if(job.status==='expired'&&job.goal_id&&job.goal_lane_id) {
+        const goal=this.#state.goals.find(item=>item.goal_id===job.goal_id);
+        const lane=goal?.lanes.find(item=>item.id===job.goal_lane_id);
+        if(goal?.state==='active'&&lane&&!lane.done_at) {
+          lane.next_launch_at=iso(now+goal.interval_minutes*60_000);
+          goal.updated_at=at;
+        }
       }
       this.#notifyJob(job,'timeout');
       changed=true;
@@ -1675,6 +1702,14 @@ export class FileQueue {
       // unknown (never recast as "nothing sent").
       const ownDraft=data.status==='needs_review'&&data.page_state?.composer_text==='our_prompt'&&!job.model_status&&!clientSafetyMarker(data.message);
       job.status=ownDraft?'blocked':wrongRolloverAddress?'needs_review':data.status;
+      if(['blocked','failed'].includes(job.status)&&job.goal_id&&job.goal_lane_id) {
+        const goal=this.#state.goals.find(item=>item.goal_id===job.goal_id);
+        const lane=goal?.lanes.find(item=>item.id===job.goal_lane_id);
+        if(goal?.state==='active'&&lane&&!lane.done_at) {
+          lane.next_launch_at=iso(this.now()+goal.interval_minutes*60_000);
+          goal.updated_at=iso(this.now());
+        }
+      }
       // Proven unsent: a retry cannot duplicate, so do not tell agents to stop.
       if(ownDraft) data={...data,message:'Not sent: the prompt is still in the composer. '+
         String(data.message||'').replace(/\s*Do not retry automatically\./,'')};
