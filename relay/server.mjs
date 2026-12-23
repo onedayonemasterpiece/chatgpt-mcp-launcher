@@ -9,7 +9,7 @@ const VERSION = '2025-11-25';
 // 2025-11-25 handshake; a client picks one with server/discover.
 const MODERN = '2026-07-28';
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
-const SERVER_INFO = {name:'chatgpt-local-chrome-launcher',version:'0.3.18'};
+const SERVER_INFO = {name:'chatgpt-local-chrome-launcher',version:'0.3.19'};
 const INSTRUCTIONS = [
   'Drives ChatGPT in the owner\'s own Chrome. Every action is a job: the call returns job_id at once, the browser does the work within seconds to a few minutes.',
   'Workflow:',
@@ -21,6 +21,7 @@ const INSTRUCTIONS = [
   '5. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
   'Events: subscribe to chatgpt_launcher.job_update to be woken when a job finishes, is blocked/failed/needs review/expired, its tab is closed, or the agent goes silent. execution separates work from delivery: awaiting_confirmation, started, progress, page_completed (read-only observation, not model done), done, failed, unconfirmed (no confirmation).',
   'Coordination (optional reminder): chatgpt_coordination_set(goal, min_agents, idle_minutes) and subscribe to chatgpt_launcher.coordination_reminder; you are reminded while fewer agents than min_agents report started/progress for longer than idle_minutes. Pause only with a reason and a duration; close it explicitly when the whole work is done or cancelled.',
+  'Persistent goals: chatgpt_goal_set(goal_id, goal_ref, interval_minutes, lanes) starts the first NEW chat immediately for each lane and repeats on this existing minute tick until every lane reports goal_done=true. Each window reads the linked project goal contract and saved checkpoints; ordinary chatgpt_report(done) ends only that window. After a successor chat is really delivered, the relay queues safe closure of earlier chats in that same lane; a tab still answering or holding a draft stays open.',
   'A job that sent nothing (blocked/expired/failed) is repeated with chatgpt_retry(job_id): exact same prompt, same chat.',
   'Rules: each result has next_step; follow it. Give every start/continue a unique request_id, reuse it for a lost response. Continuation count changes only once on confirmed delivery, not on queued/blocked attempts. Never continue/handoff an active or uncertain job (needs_review/unconfirmed): first reconcile it, never blind retry. No old tab is automatically closed. Jobs stuck queued: check chatgpt_device_status.',
 ].join('\n');
@@ -97,8 +98,20 @@ const TOOL_LIST = [
     inputSchema:{type:'object',properties:{reason:{type:'string',maxLength:300}},additionalProperties:false},
   },
   {
-    name:'chatgpt_report',description:'For the ChatGPT conversation that received a launcher prompt ONLY: confirm with status "started" as soon as you begin; during long work you may send "progress" with a short note; at the end "done" with a short summary, "failed" with the reason, or "blocked" when you cannot go on without a decision by someone else (say exactly which decision and from whom). Use the job_id quoted in the prompt. Agents that launch tasks must not call this; they read the result via chatgpt_task_status.',
-    inputSchema:{type:'object',properties:{job_id:{type:'string',description:'job_id quoted in the prompt.'},status:{type:'string',enum:['started','progress','done','failed','blocked']},summary:{type:'string',maxLength:20000,description:'Short progress note, result (done), reason (failed), or for blocked: exactly which decision is needed and from whom.'},failure_kind:{type:'string',enum:['client_safety_rejection'],description:'Only for status=blocked on a book task after an explicit OpenAI client-side tool safety rejection before the RKB handler. Provide the exact refusal in summary; never infer from ordinary errors.'}},required:['job_id','status'],additionalProperties:false},
+    name:'chatgpt_goal_set',description:'Register or update one durable project goal. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes using the existing minute tick until that lane reports goal_done=true. Project goal_ref is the source of truth; repeated windows recover from project files rather than previous chat state. Multiple lane IDs are supported for later parallel work.',
+    inputSchema:{type:'object',properties:{goal_id:{type:'string',minLength:1,maxLength:40},goal_ref:{type:'string',minLength:8,maxLength:2000},
+      interval_minutes:{type:'number',minimum:1,maximum:1440,description:'Default 30.'},enabled:{type:'boolean',description:'Default true; false pauses this goal.'},device_id:COMMON.device_id,
+      lanes:{type:'array',minItems:1,maxItems:20,items:{type:'object',properties:{id:{type:'string',minLength:1,maxLength:20},name:{type:'string',maxLength:120},
+        initial_chat_url:{type:'string',description:'Optional earlier conversation in this lane; the relay closes it after a real successor is delivered.'}},required:['id'],additionalProperties:false}}},
+      required:['goal_id','goal_ref','lanes'],additionalProperties:false},
+  },
+  {
+    name:'chatgpt_goal_status',description:'Read the durable goal, its lanes, completion state, next scheduled launch and latest job IDs. Omit goal_id to list all goals.',
+    inputSchema:{type:'object',properties:{goal_id:{type:'string',maxLength:40}},additionalProperties:false},
+  },
+  {
+    name:'chatgpt_report',description:'For the ChatGPT conversation that received a launcher prompt ONLY: confirm with status "started" as soon as you begin; during long work you may send "progress" with a short note; at the end "done" with a short summary, "failed" with the reason, or "blocked" when you cannot go on without a decision by someone else (say exactly which decision and from whom). Use the job_id quoted in the prompt. For a persistent goal, add goal_done=true only when every criterion for that entire lane is complete and verified in the project; ordinary done only completes this window. Agents that launch tasks must not call this; they read the result via chatgpt_task_status.',
+    inputSchema:{type:'object',properties:{job_id:{type:'string',description:'job_id quoted in the prompt.'},status:{type:'string',enum:['started','progress','done','failed','blocked']},summary:{type:'string',maxLength:20000,description:'Short progress note, result (done), reason (failed), or for blocked: exactly which decision is needed and from whom.'},failure_kind:{type:'string',enum:['client_safety_rejection'],description:'Only for status=blocked on a book task after an explicit OpenAI client-side tool safety rejection before the RKB handler. Provide the exact refusal in summary; never infer from ordinary errors.'},goal_done:{type:'boolean',description:'For a persistent goal window only: true means every criterion for the entire lane is complete and verified in the project. This stops further starts only when all lanes are done.'}},required:['job_id','status'],additionalProperties:false},
   },
   {
     name:'chatgpt_device_status', description:'Diagnostics: whether the owner\'s Chrome is online and accepting commands, and which launcher version it runs. Use when jobs stay queued.',
@@ -352,6 +365,10 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
               value=await queue.coordinationSet(args);
             } else if (name==='chatgpt_coordination_close') {
               value=await queue.coordinationClose(args.reason);
+            } else if (name==='chatgpt_goal_set') {
+              value=await queue.goalSet(args);
+            } else if (name==='chatgpt_goal_status') {
+              value=queue.goalStatus(args.goal_id);
             } else throw new Error('Unknown tool');
             out=rpcOk(data.id,wrap(resultText(value)));
           } catch(err) {out=rpcOk(data.id,wrap(resultText({error:err.message},true)));}
