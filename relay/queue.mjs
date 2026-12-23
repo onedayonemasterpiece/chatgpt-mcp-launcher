@@ -199,7 +199,7 @@ function requireString(value, name, maxLen = 256) {
 }
 
 export class FileQueue {
-  #state = { jobs: [], device_status: {}, chats: [], subscriptions: [], outbox: [], coordination: null, request_receipts: [], book_tasks: [], book_cycles: {} };
+  #state = { jobs: [], device_status: {}, chats: [], subscriptions: [], outbox: [], coordination: null, request_receipts: [], book_tasks: [], book_cycles: {}, goals: [] };
   #serial = Promise.resolve();
   // silenceMs: no report from the agent for this long after started/progress
   // means "unconfirmed"; confirmMs: the same for a sent prompt never confirmed.
@@ -387,7 +387,7 @@ export class FileQueue {
         outbox:Array.isArray(parsed.outbox)?parsed.outbox:[],coordination:parsed.coordination||null,
         request_receipts:Array.isArray(parsed.request_receipts)?parsed.request_receipts:[],
         book_tasks:Array.isArray(parsed.book_tasks)?parsed.book_tasks:[],
-        book_cycles:parsed.book_cycles||{}};
+        book_cycles:parsed.book_cycles||{},goals:Array.isArray(parsed.goals)?parsed.goals:[]};
       // Preserve an existing shared cycle, including its already assigned rest.
       // Only its ownership changes; no work or rest clock is reset.
       for(const deviceId of Object.keys(this.devices)) {
@@ -591,6 +591,7 @@ export class FileQueue {
         id:jobId,action,prompt,effort,device_id:deviceId,
         chat_url:target,slack_thread_url:args.slack_thread_url||null,
         request_id:requestId||null,status:'queued',created_at:now,
+        ...(args.goal_id&&args.goal_lane_id?{goal_id:args.goal_id,goal_lane_id:args.goal_lane_id}:{}),
         ...((book||(internalBook&&args.book_task_id))?{book_task_id:book?jobId:args.book_task_id,
           book_index:book?0:args.book_index,
           book_accepted_pages_at_creation:args.book_accepted_pages_at_creation??null,
@@ -887,6 +888,139 @@ export class FileQueue {
       return {open:false,closed:current.id};
     });
   }
+  #goalPrompt(goal,lane) {
+    return [
+      'Это очередное рабочее окно постоянной цели «'+goal.goal_id+'».',
+      'Единственный актуальный контракт цели и критерии готовности: '+goal.goal_ref,
+      'Рабочая дорожка: '+lane.id+'. Сначала прочитай файл цели целиком, затем документы проекта, прямо указанные в нём.',
+      'Перед каждым изменением перечитай актуальное состояние проекта из main. Для перевода Гиппеля источником позиции и покрытия служат progress.yaml и сохранённые parts; для следующих стадий — соответствующие журналы и критерии проекта. Не полагайся на память предыдущего окна, старый runner lease или один лишь статус Launcher.',
+      'Окно может быть не первым и не единственным. Не жди другие окна и не ставь блокировки. Найди последнюю реально сохранённую границу, проверь её по источнику и выполни следующий ещё не выполненный полезный шаг. Не дублируй и не перезаписывай уже сохранённую работу без доказанной причины.',
+      'Сохрани законченный блок в проекте штатным способом и обязательно прочитай сохранённые файлы обратно из main. Затем обнови проектный checkpoint. Не считай завершение своего окна завершением всей цели.',
+      'Перед завершением проверь все критерии этой дорожки, заданные в файле цели. Вызови chatgpt_report для этого job_id со status="done" и кратким результатом. Передай goal_done=true только когда каждый критерий текущей дорожки завершён и подтверждён в проекте; иначе goal_done=false. Общая цель остановится, когда goal_done=true передадут все её дорожки.'
+    ].join('\n\n');
+  }
+  #goalPublic(goal) {
+    if(!goal)return null;
+    return {goal_id:goal.goal_id,goal_ref:goal.goal_ref,interval_minutes:goal.interval_minutes,
+      device_id:goal.device_id,enabled:goal.enabled,state:goal.state,created_at:goal.created_at,
+      updated_at:goal.updated_at,done_at:goal.done_at||null,
+      lanes:goal.lanes.map(lane=>({id:lane.id,name:lane.name||null,run_count:lane.run_count||0,
+        last_job_id:lane.last_job_id||null,last_started_at:lane.last_started_at||null,
+        next_launch_at:lane.next_launch_at||null,last_enqueue_error:lane.last_enqueue_error||null,
+        initial_chat_url:lane.initial_chat_url||null,done_at:lane.done_at||null,
+        done_job_id:lane.done_job_id||null,done_summary:lane.done_summary||null}))};
+  }
+  async goalSet(args={}) {
+    return this.#run(async()=>{
+      const goalId=requireString(args.goal_id,'goal_id',40);
+      if(!/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(goalId))throw Error('goal_id must be a short alphanumeric id');
+      const goalRef=requireString(args.goal_ref,'goal_ref',2000);
+      const interval=args.interval_minutes??30;
+      if(typeof interval!=='number'||interval<1||interval>1440)throw Error('interval_minutes must be 1-1440');
+      const deviceId=args.device_id||'desktop';
+      if(!Object.hasOwn(this.devices,deviceId))throw Error('Unknown device_id');
+      const enabled=args.enabled??true;
+      if(typeof enabled!=='boolean')throw Error('enabled must be boolean');
+      const specs=args.lanes??[{id:'main'}];
+      if(!Array.isArray(specs)||specs.length<1||specs.length>20)throw Error('lanes must contain 1-20 lanes');
+      const ids=new Set();
+      const old=this.#state.goals.find(item=>item.goal_id===goalId);
+      const previous=new Map((old?.lanes||[]).map(lane=>[lane.id,lane]));
+      const now=this.now();
+      const lanes=specs.map(spec=>{
+        if(!spec||typeof spec!=='object'||Array.isArray(spec))throw Error('Invalid goal lane');
+        const id=requireString(spec.id,'lane.id',20);
+        if(!/^[a-z0-9][a-z0-9_-]{0,19}$/i.test(id)||ids.has(id))throw Error('Invalid or duplicate goal lane id');
+        ids.add(id);
+        const lane=previous.get(id)||{id,run_count:0,next_launch_at:iso(now),last_job_id:null,done_at:null};
+        if(spec.name!==undefined)lane.name=requireString(spec.name,'lane.name',120);
+        if(spec.initial_chat_url!==undefined) {
+          const initial=canonicalChatUrl(spec.initial_chat_url);
+          if(!initial)throw Error('initial_chat_url must be a canonical ChatGPT conversation URL');
+          lane.initial_chat_url=initial;
+        }
+        lane.next_launch_at||=iso(now);
+        return lane;
+      });
+      const goal=old||{goal_id:goalId,created_at:iso(now),lanes:[]};
+      const allDone=lanes.length>0&&lanes.every(lane=>lane.done_at);
+      Object.assign(goal,{goal_ref:goalRef,interval_minutes:interval,device_id:deviceId,
+        enabled,state:allDone?'done':enabled?'active':'paused',
+        updated_at:iso(now),lanes,done_at:allDone?(goal.done_at||iso(now)):null});
+      if(!old)this.#state.goals.push(goal);
+      if(goal.state==='active')await this.#driveGoals(now);
+      await this.#save();
+      return this.#goalPublic(goal);
+    });
+  }
+  goalStatus(goalId) {
+    if(goalId!==undefined) {
+      const goal=this.#state.goals.find(item=>item.goal_id===goalId);
+      return goal?this.#goalPublic(goal):null;
+    }
+    return {goals:this.#state.goals.map(goal=>this.#goalPublic(goal))};
+  }
+  async #driveGoals(now) {
+    let changed=false;
+    for(const goal of this.#state.goals) {
+      if(!goal.enabled||goal.state!=='active')continue;
+      for(const lane of goal.lanes) {
+        if(lane.done_at)continue;
+        const due=Date.parse(lane.next_launch_at||'');
+        if(Number.isFinite(due)&&due>now)continue;
+        const sequence=(lane.run_count||0)+1;
+        try {
+          const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
+            device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
+            goal_id:goal.goal_id,goal_lane_id:lane.id});
+          lane.run_count=sequence;
+          lane.last_job_id=job.job_id;
+          lane.last_started_at=iso(now);
+          lane.next_launch_at=iso(now+goal.interval_minutes*60_000);
+          lane.last_enqueue_error=null;
+        } catch(err) {
+          lane.last_enqueue_error=String(err?.message||err).slice(0,500);
+          lane.next_launch_at=iso(now+goal.interval_minutes*60_000);
+        }
+        changed=true;
+      }
+      if(goal.lanes.length&&goal.lanes.every(lane=>lane.done_at)) {
+        goal.state='done';goal.enabled=false;goal.done_at||=iso(now);goal.updated_at=iso(now);
+        changed=true;
+      }
+    }
+    return changed;
+  }
+  async #retireGoalPredecessors() {
+    const history=[...this.#state.request_receipts.map(receipt=>receipt.job),...this.#state.jobs]
+      .sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at));
+    const now=this.now();
+    let changed=false;
+    for(const goal of this.#state.goals)for(const lane of goal.lanes) {
+      const delivered=history.filter(job=>job.goal_id===goal.goal_id&&job.goal_lane_id===lane.id&&
+        job.action==='start'&&job.status==='sent'&&job.result_chat_url);
+      const current=delivered.at(-1)?.result_chat_url||null;
+      if(!current)continue; // keep the predecessor until a real successor URL is known
+      const retired=new Set([...delivered.slice(0,-1).map(job=>job.result_chat_url),lane.initial_chat_url]
+        .filter(url=>url&&url!==current));
+      for(const url of retired) {
+        const previous=history.findLast(job=>job.action==='close'&&job.goal_id===goal.goal_id&&
+          job.goal_lane_id===lane.id&&job.chat_url===url);
+        if(previous&&(['queued','claimed','closed'].includes(previous.status)||
+          now-Date.parse(previous.created_at)<5*60_000||
+          (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
+        try {
+          await this.#enqueue({action:'close',chat_url:url,device_id:goal.device_id,
+            request_id:'goal-close-'+lane.id+'-'+chatIdFromUrl(url)+'-'+(previous?.id||goal.goal_id),
+            goal_id:goal.goal_id,goal_lane_id:lane.id});
+          changed=true;
+        } catch(err) {
+          console.error('goal predecessor tab close',goal.goal_id,lane.id,err?.message);
+        }
+      }
+    }
+    return changed;
+  }
   #activeAgents(now) {
     const latest=new Map();
     for(const job of this.#state.jobs) {
@@ -948,6 +1082,8 @@ export class FileQueue {
         }
       }
       if(await this.#driveBooks(now)) changed=true;
+      if(await this.#driveGoals(now)) changed=true;
+      if(await this.#retireGoalPredecessors()) changed=true;
       if(changed) await this.#save();
     });
   }
@@ -1351,6 +1487,9 @@ export class FileQueue {
       if(data.failure_kind!==undefined && (data.failure_kind!=='client_safety_rejection'||
         data.status!=='blocked'||!job.book_task_id||typeof data.summary!=='string'||!data.summary.trim()))
         throw Error('failure_kind requires blocked book report with exact refusal summary');
+      if(data.goal_done!==undefined&&typeof data.goal_done!=='boolean')throw Error('goal_done must be boolean');
+      if(data.goal_done===true&&(data.status!=='done'||!job.goal_id||!job.goal_lane_id))
+        throw Error('goal_done=true requires a done report for a goal window');
       const now=new Date(this.now()).toISOString();
       // A late "started" or "progress" never undoes a finished report.
       // done/failed are final; blocked is not: once the decision is given (in
@@ -1384,9 +1523,22 @@ export class FileQueue {
       }
       // One event per outcome per episode: a repeated identical report is not news,
       // a second blocked after resuming is.
+      let goal=null;
+      if(data.goal_done===true) {
+        goal=this.#state.goals.find(item=>item.goal_id===job.goal_id);
+        const lane=goal?.lanes.find(item=>item.id===job.goal_lane_id);
+        if(!goal||!lane)throw Error('Goal or lane no longer exists for this job');
+        lane.done_at||=now;lane.done_job_id=id;
+        lane.done_summary=String(data.summary||'').slice(0,500);
+        goal.updated_at=now;
+        if(goal.lanes.length&&goal.lanes.every(item=>item.done_at)) {
+          goal.state='done';goal.enabled=false;goal.done_at||=now;
+        }
+      }
       if(!ongoing) this.#notifyJob(job,'model|'+(job.model_episode||0));
       await this.#save();
-      return {ok:true,job_id:id,model_status:job.model_status};
+      return {ok:true,job_id:id,model_status:job.model_status,
+        ...(goal?{goal:this.#goalPublic(goal)}:{})};
     });
   }
   status(jobId) {
