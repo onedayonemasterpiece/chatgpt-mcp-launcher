@@ -10,7 +10,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
                   commandResult=true,refuseInput=false,delayedInput=false,expireAfterInsert=false,
                   reasoning='on',reasoningSemantic=true,reasoningVisual=true,
                   reasoningSpaceActivates=true,reasoningClickActivates=true,reasoningDepth=0,
-                  reasoningDuplicateLabels=1,reasoningDistinctControls=false}={}) {
+                  reasoningDuplicateLabels=1,reasoningDistinctControls=false,reasoningDelayedPolls=0}={}) {
  // Each read of a transient address counts as time passing; the final one stays.
  let clock=0;
  let current=href; const queue=[];
@@ -18,7 +18,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
      return queue.length?queue[0].url:current;},
    set href(v){current=v;queue.push(...transientUrls.map(url=>({url,reads:8})));}};
  const state={elapsedMs:0,clicks:0,unrelatedClicks:0,insertions:0,nativeSubmits:0,buttonChecks:0,answerChecks:0,enters:0,pastes:0,spaces:0,
-   reasoningFocuses:0,reasoningKeydowns:0,reasoningKeyups:0,reasoningClicks:0};
+   reasoningFocuses:0,reasoningKeydowns:0,reasoningKeyups:0,reasoningClicks:0,reasoningSearches:0};
  const visible=()=>({width:160,height:34});
  const delivered=()=>{editor.innerText='';location.href='https://chatgpt.com/c/abcd1234';};
  let reasoningOn=reasoning==='on';
@@ -39,7 +39,7 @@ function fixture({formOnly=false,ambiguous=false,noButton=false,nativeSubmits=tr
    getAttribute:()=> 'false',focus(){},dispatchEvent:()=>true,click(){}};
  const reasoningLabels=Array.from({length:Math.max(1,reasoningDuplicateLabels)},(_,index)=>({
    innerText:'Размышление',textContent:'Размышление',className:'',isConnected:true,
-   getBoundingClientRect:visible,
+   getBoundingClientRect:()=> (++state.reasoningSearches>reasoningDelayedPolls?visible():{width:0,height:0}),
    closest:selector=>selector.includes('button')||selector.includes('role')?
      (reasoningDistinctControls&&index>0?reasoningButton2:reasoningButton):null,
  }));
@@ -135,6 +135,19 @@ test('reasoning mode is turned on with focused Space before Send',async()=>{
  assert.match(result.message,/Reasoning mode enabled and verified/);
 });
 
+test('a late reasoning control is found by one 12-second composer recheck',async()=>{
+ const f=fixture({reasoning:'off',reasoningDelayedPolls:1});
+ const result=await f.run({action:'start',prompt:'wait for hydrated reasoning control',effort:'auto'});
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.equal(f.state.reasoningSearches,2,'search once immediately and once after the hydration wait');
+ assert.ok(f.state.elapsedMs>=12000,'the second search must happen after the bounded wait');
+ assert.equal(f.state.reasoningFocuses,1);
+ assert.equal(f.state.reasoningKeydowns,1);
+ assert.equal(f.state.reasoningKeyups,1);
+ assert.equal(f.state.reasoningClicks,0);
+ assert.equal(f.state.clicks,1);
+});
+
 test('reasoning label is found beyond eight nested composer wrappers',async()=>{
  const f=fixture({reasoning:'off',noForm:true,reasoningDepth:12});
  const result=await f.run({action:'start',prompt:'deep reasoning footer',effort:'auto'});
@@ -206,6 +219,7 @@ test('a missing reasoning toggle blocks the prompt before Send or form submissio
  assert.equal(f.state.clicks,0);
  assert.equal(f.state.nativeSubmits,0);
  assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
+ assert.ok(f.state.elapsedMs>=12000,'absence is confirmed only after the delayed recheck');
  assert.equal(f.editor.innerText,prompt,'the prompt remains an unsent draft');
 });
 

@@ -234,9 +234,19 @@
     if(colors.some(blueColor)) return true;
     return colors.length ? false : null;
   }
-  async function enableReasoning(input) {
-    const found=reasoningToggle(input);
-    if(found.missing) return {ok:false,message:'The «Размышление» control was not found in this composer'};
+  async function enableReasoning(input,prompt) {
+    let target=input;
+    let found=reasoningToggle(target);
+    if(found.missing) {
+      // ChatGPT can render the editor before the reasoning control in its toolbar.
+      // Recheck once after hydration, but only if this is still our exact draft.
+      await sleep(12_000);
+      target=composer();
+      if(!target || (typeof prompt==='string' && !promptFirst(draftText(target),prompt)))
+        return {ok:false,message:'The composer changed while waiting for the «Размышление» control'};
+      found=reasoningToggle(target);
+    }
+    if(found.missing) return {ok:false,message:'The «Размышление» control was not found after a 12-second recheck'};
     if(found.blocked) return {ok:false,message:found.blocked};
     const {control,label}=found;
     let enabled=reasoningEnabledState(control,label);
@@ -513,7 +523,7 @@
         mentionNote=' App mention skipped (it landed in the wrong place).';
       }
     }
-    const reasoningResult=await enableReasoning(ready);
+    const reasoningResult=await enableReasoning(ready,job.prompt);
     if(!reasoningResult.ok) {
       return {status:'blocked',message:reasoningResult.message+'; task was not sent'};
     }
