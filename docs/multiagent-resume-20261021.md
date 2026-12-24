@@ -83,10 +83,10 @@ Subscribing verifies the callback with a signed challenge. Events are signed wit
 
 ## Persistent project goals (23 December 2026)
 
-A project goal is separate from the optional multi-agent coordination reminder:
+A goal is plain text, separate from the optional multi-agent coordination reminder:
 
-- `chatgpt_goal_set(goal_id, goal_ref, interval_minutes, lanes)` stores a durable goal in the existing Relay queue file. It starts a NEW chat immediately for each lane, then the existing minute tick starts another NEW chat when that lane's interval is due. Default cadence is 30 minutes.
-- The project file referenced by `goal_ref` is the source of truth. Each window reads the current project checkpoint and recomputes its next unfinished work; the Relay does not wait for, count, lock, or gate on other windows.
+- `chatgpt_goal_set(goal_id, goal_prompt, interval_minutes, lanes)` stores the supplied `goal_prompt` string in the existing Relay queue file. It starts a NEW chat immediately for each lane, then the existing minute tick starts another NEW chat when that lane's interval is due. Default cadence is 30 minutes.
+- Each window receives the `goal_prompt` text unchanged. The Relay adds only the lane identity and the technical completion-reporting note; it does not interpret the prompt, require a project document, or impose a memory/read order. Each goal defines those instructions in its own text.
 - `chatgpt_report(status="done")` completes one window only. `goal_done=true` marks its lane complete. The overall goal becomes done only after every configured lane has reported completion.
 - Once a successor chat has a confirmed real URL, the Relay queues closure of earlier chats in that goal lane. It uses the existing safe `close` action: tabs still generating or holding an unsent draft remain open and are retried later. Ordinary start/continue jobs do not close predecessor tabs.
-- `chatgpt_goal_status(goal_id?)` reads the persisted goal and lane checkpoints. No second timer, service, database, queue, browser probe loop, or active-window lock is introduced.
+- `chatgpt_goal_status(goal_id?)` reads the persisted goal prompt and lane checkpoints. No second timer, service, database, queue, browser probe loop, or active-window lock is introduced.
