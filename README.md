@@ -20,7 +20,42 @@ Once installed, in Chrome navigate to `chrome://extensions`, enable Developer mo
 %LOCALAPPDATA%\ChatGPTMcpLauncher\source\chatgpt-launcher\extension
 ```
 
-If an old Launcher is already loaded from a different folder, disable the old extension before using this one, to avoid duplicate heartbeats. A new Chrome extension ID cannot automatically inherit the previous token. Enter the device token only in the extension's local popup, never in Slack or GitHub. Relay URL: `https://ideas.kenigevents.ru/chatgpt-launcher`; device ID: `desktop`. If the same directory was already loaded in Chrome, there is no need to reinstall.
+If an old Launcher is already loaded from a different folder **in the same Chrome profile**, disable that old copy to avoid duplicate heartbeats. A new Chrome extension ID cannot automatically inherit the previous token. Enter the device token only in the extension's local popup, never in Slack or GitHub. Relay URL: `https://ideas.kenigevents.ru/chatgpt-launcher`; the primary device ID is `desktop`. If the same directory was already loaded in Chrome, there is no need to reinstall.
+
+## Two Chrome profiles on one Windows computer
+
+The supported two-account setup uses **one Windows updater, one unpacked extension directory and one Relay**, loaded independently in two Chrome profiles under the same Windows user. Chrome's `storage.local` is profile-specific, so the two profiles keep different device IDs and tokens even though they point to the same source directory.
+
+1. Run the one-time Windows installer above **once**. It creates the single scheduled task `ChatGPT MCP Launcher Updates` and the shared directory `%LOCALAPPDATA%\\ChatGPTMcpLauncher\\source\\chatgpt-launcher\\extension`. Do not run `install.ps1 -Install` a second time for the second Chrome profile.
+2. In the first Chrome profile, keep the existing unpacked extension and configure `device ID = desktop` with the existing device token. The relay displays it as **Маяк**.
+3. Open the second Chrome profile (signed into the second ChatGPT account). Go to `chrome://extensions`, enable Developer mode, select **Load unpacked**, and choose the exact same directory: `%LOCALAPPDATA%\\ChatGPTMcpLauncher\\source\\chatgpt-launcher\\extension`.
+4. Open the extension popup in that second profile and configure the same Relay URL, `device ID = fregat`, and the separately provisioned Fregat device token. Enable command acceptance and save. Its popup should identify the device as **Фрегат** after its first heartbeat.
+5. Connect the Launcher MCP in the second ChatGPT account to the same Relay URL using the existing `LAUNCHER_MCP_TOKEN` — both ChatGPT accounts use the same MCP connection. To target the second profile, pass `launcher: "Фрегат"`; `launcher: "Маяк"` targets the first profile.
+
+The second Chrome profile does **not** get a second updater task. The single Windows task downloads and atomically installs one revision into the shared directory. Each loaded Chrome profile independently sees the shared revision marker and reloads its own extension worker; each profile then reports its active revision and integrity to the Relay. Thus a source update is installed once but activated and verified in both Chrome profiles. The update button in either profile invokes that same per-user updater. This setup assumes both Chrome profiles run under the same Windows user; a different Windows user has a separate `%LOCALAPPDATA%` and requires its own one-time installer.
+
+### Server-side device and MCP policy
+
+Keep the existing `LAUNCHER_MCP_TOKEN` unchanged for the primary account. `LAUNCHER_DEVICES_JSON` accepts legacy string tokens or named device objects. Add the second device without replacing the existing desktop token:
+
+```json
+{
+  "desktop": {
+    "token": "<existing-desktop-device-token>",
+    "name": "Маяк",
+    "book_slots": 11
+  },
+  "fregat": {
+    "token": "<new-fregat-device-token>",
+    "name": "Фрегат",
+    "book_slots": 3
+  }
+}
+```
+
+Both ChatGPT accounts use the same existing `LAUNCHER_MCP_TOKEN`; do not add a per-account `LAUNCHER_MCP_CLIENTS_JSON` entry. The existing MCP token can address both devices. The only separate credentials are the per-device tokens in `LAUNCHER_DEVICES_JSON`, so each Chrome profile authenticates only as its own device. For the existing first installation, the legacy string entry `"desktop": "<existing-token>"` remains valid: the Relay preserves that token and automatically displays the device as **Маяк**. You do not need to rotate the current device token or reconfigure the first Chrome profile. Book imports discovered automatically are assigned in proportion to each device's configured `book_slots`; an existing import stays pinned to its original device for all continuations and recovery.
+
+Use `chatgpt_list_devices` to inspect both names, online state, active/installed revisions and slot counts. Omit `launcher` to use the primary profile **Маяк**; pass `launcher: "Фрегат"` to send to the second Chrome profile. Both ChatGPT accounts may target either profile using the same MCP connection. The initial automatic RKB capacity is 11 + 3 book slots; raising Фрегат to 11 later requires only changing `book_slots` to 11 and restarting the existing Relay, not adding another updater or queue.
 
 ## Low-impact automatic updates
 

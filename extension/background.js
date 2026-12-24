@@ -512,7 +512,10 @@ async function sendHeartbeat(config) {
   const response=await relayFetch(config,'POST','/device/report',status);
   if(!response.ok) throw new Error('Heartbeat was not acknowledged');
   await api.set({lastHeartbeatAt:new Date().toISOString(),
-    lastReportedRevision:response.reported_revision||null,lastError:null});
+    lastReportedRevision:response.reported_revision||null,
+    serverDeviceName:response.device_name||config.deviceId,
+    serverBookSlots:Number.isInteger(response.book_slots)?response.book_slots:null,
+    lastError:null});
   return version;
 }
 async function poll() {
@@ -595,9 +598,10 @@ chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
     }
     if(message.type==='GET_VERSION') {
       const version=await runningVersion();
-      const {config,lastHeartbeatAt,lastError,pendingReport}=await api.get(
-        ['config','lastHeartbeatAt','lastError','pendingReport']);
-      return {...version,accepting_commands:!!config?.enabled,
+      const {config,lastHeartbeatAt,lastError,pendingReport,serverDeviceName,serverBookSlots}=await api.get(
+        ['config','lastHeartbeatAt','lastError','pendingReport','serverDeviceName','serverBookSlots']);
+      return {...version,device_name:serverDeviceName||(config?.deviceId==='desktop'?'Маяк':config?.deviceId||null),book_slots:serverBookSlots??null,
+        accepting_commands:!!config?.enabled,
         last_heartbeat_at:lastHeartbeatAt||null,last_connection_error:lastError?.message||null,
         pending_send:!!pendingReport};
     }

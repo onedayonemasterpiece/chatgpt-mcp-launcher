@@ -716,6 +716,35 @@ test('the owner queue accepts up to eleven independent book slots and rejects a 
   assert.equal(f.q.bookPower().target_books,11);
 });
 
+test('two Chrome devices split automatic RKB discovery by their configured 11+3 slots',async t=>{
+  let time=Date.parse('2026-10-30T06:00:00Z');
+  const devices={
+    desktop:{token:'d'.repeat(32),name:'Маяк',book_slots:11},
+    fregat:{token:'f'.repeat(32),name:'Фрегат',allowed_workloads:['rkb_book_import'],book_slots:3}
+  };
+  const dir=await mkdtemp(join(tmpdir(),'launcher-multi-device-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
+  await q.initialize();
+  assert.equal(q.deviceStatus('desktop').book_slots,11);
+  assert.equal(q.deviceStatus('fregat').book_slots,3);
+  const books=Array.from({length:14},(_,index)=>({
+    ingestion_id:'aaaaaaaa-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
+    title:'Book '+(index+1),state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time-2*60*60_000).toISOString()
+  }));
+  const discovered=await q.discoverBooks({books});
+  assert.equal(discovered.queued,14);
+  const assigned=discovered.job_ids.map(id=>q.status(id));
+  assert.equal(assigned.filter(job=>job.device_id==='desktop').length,11);
+  assert.equal(assigned.filter(job=>job.device_id==='fregat').length,3);
+  assert.equal(q.bookPower().target_books,14);
+  assert.equal(q.activeBooks().filter(item=>item.device_id==='desktop').length,11);
+  assert.equal(q.activeBooks().filter(item=>item.device_id==='fregat').length,3);
+  assert.equal(q.deviceStatus('desktop').name,'Маяк');
+  assert.equal(q.deviceStatus('fregat').name,'Фрегат');
+});
+
 test('RKB failed/blocker completes a one-book list with error; processing/wait never means stale',async t=>{
   const f=await fixture(t);
   const first=await f.start();
@@ -972,7 +1001,7 @@ test('repeated explicit client safety rejection stops only this book after queue
     .filter(j=>j.book_task_id===first.job_id&&['start','continue'].includes(j.action));
   assert.equal(laterJobs.length,initialJobs,'no new sends, rollover or retry after stale RKB and restart');
   assert.ok(!laterJobs.some(j=>j.status==='queued'||j.status==='claimed'));
-  assert.deepEqual(reloaded.activeBooks(),[{book_task_id:other.job_id,ingestion_id:ING2}]);
+  assert.deepEqual(reloaded.activeBooks(),[{book_task_id:other.job_id,ingestion_id:ING2,device_id:'desktop'}]);
   assert.equal(reloaded.pendingBookNotices().length,2);
   for(const notice of reloaded.pendingBookNotices())await reloaded.bookNoticeSent(first.job_id,notice.notice_id);
   assert.equal(reloaded.pendingBookNotices().length,0,'exactly one terminal notice');

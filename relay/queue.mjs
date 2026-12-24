@@ -208,6 +208,14 @@ export class FileQueue {
     this.bookConcurrency=bookConcurrency;
     this.file = file;
     this.devices = devices;
+    this.deviceSettings = Object.fromEntries(Object.entries(devices).map(([id,raw])=>{
+      const config=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{};
+      const fallbackSlots=id==='desktop'||Object.keys(devices).length===1?bookConcurrency:0;
+      const slots=config.book_slots??fallbackSlots;
+      if(!Number.isInteger(slots)||slots<0||slots>11)throw Error('device book_slots must be 0–11');
+      return [id,{name:typeof config.name==='string'&&config.name.trim()?config.name.trim():id==='desktop'?'Маяк':id,
+        book_slots:slots}];
+    }));
     this.now = now;
     this.random = random;
     this.silenceMs = silenceMs;
@@ -356,8 +364,11 @@ export class FileQueue {
     if (!Object.hasOwn(this.devices, deviceId)) throw new Error('Unknown device');
     const observation = this.deviceObservations.get(deviceId) || null;
     const lastJob = [...this.#state.jobs].reverse().find(j=>j.device_id===deviceId);
+    const settings=this.deviceSettings[deviceId]||{name:deviceId,book_slots:0};
     return {
       device_id:deviceId,
+      name:settings.name,
+      book_slots:settings.book_slots,
       online:this.seenThisProcess.has(deviceId) && !!observation && Date.now()-Date.parse(observation.last_seen_at)<120_000,
       last_seen_at:observation?.last_seen_at || null,
       revision:observation?.revision || null,
@@ -658,6 +669,24 @@ export class FileQueue {
     const chats=this.#state.chats.filter(c=>c.device_id===deviceId);
     return referenceToUrl(reference,chats,jobs);
   }
+  jobContext(jobId) {
+    const job=this.#state.jobs.find(item=>item.id===jobId)||
+      this.#state.request_receipts.find(item=>item.job?.id===jobId)?.job;
+    return job?{device_id:job.device_id}:null;
+  }
+  listDevices() {
+    return {devices:Object.keys(this.devices).map(id=>this.deviceStatus(id))};
+  }
+  #chooseBookDevice() {
+    const candidates=Object.keys(this.devices).map(id=>{
+      const slots=this.deviceSettings[id]?.book_slots||0;
+      const assigned=this.#state.book_tasks.filter(task=>task.state==='active'&&task.device_id===id).length;
+      return {id,slots,assigned,ratio:slots?assigned/slots:Infinity};
+    }).filter(item=>item.slots>0);
+    candidates.sort((a,b)=>a.ratio-b.ratio||a.assigned-b.assigned||
+      (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
+    return candidates[0]?.id||null;
+  }
   listChats(deviceId='desktop',limit=20) {
     if(!Object.hasOwn(this.devices,deviceId))throw Error('Unknown device');
     if(!Number.isInteger(limit)||limit<1||limit>50)throw Error('limit must be 1-50');
@@ -715,7 +744,8 @@ export class FileQueue {
     const actual=job.result_chat_url||(job.delivery_action==='start'?null:job.chat_url);
     const chat=this.#state.chats.find(c=>c.chat_url===actual&&c.device_id===job.device_id);
     const book=this.#state.book_tasks.find(t=>t.id===job.book_task_id);
-    return {job_id:job.id,...publicJob,chat_url:actual,chat_id:chatIdFromUrl(actual),
+    return {job_id:job.id,...publicJob,device_name:this.deviceSettings[job.device_id]?.name||job.device_id,
+      chat_url:actual,chat_id:chatIdFromUrl(actual),
       ...(book?{book_task:this.#bookPublic(book)}:{}),
       continuation_count:continuationCount(chat?.continuation_count),
       execution:this.#execution(job),next_step:nextStep(job)};
@@ -1141,11 +1171,13 @@ export class FileQueue {
           continue;
         }
         try {
+          const deviceId=this.#chooseBookDevice();
+          if(!deviceId)continue;
           const job=await this.#enqueue({
             action:'start',
             prompt:'Продолжи существующий импорт этой книги в RKB.',
             effort:'high',
-            device_id:'desktop',
+            device_id:deviceId,
             request_id:'rkb-auto-resume-'+book.ingestion_id,
             book:{books:[book],continuation_prompt:
               'Продолжай полный импорт этой книги до RKB finalized/done. Сначала book_ingest(status); принятые страницы не повторяй.'},
@@ -1238,9 +1270,11 @@ export class FileQueue {
   }
   activeBooks() {
     const now=this.now();
-    return this.#state.book_tasks.filter(task=>task.state==='active'&&!this.#bookYielded(task,now))
-      .slice(0,this.bookConcurrency)
-      .map(task=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id}));
+    const active=this.#state.book_tasks.filter(task=>task.state==='active'&&!this.#bookYielded(task,now));
+    return Object.keys(this.devices).flatMap(deviceId=>active
+      .filter(task=>task.device_id===deviceId)
+      .slice(0,this.deviceSettings[deviceId]?.book_slots||0)
+      .map(task=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id,device_id:deviceId})));
   }
   bookPower() {
     const now=this.now();
@@ -1249,7 +1283,8 @@ export class FileQueue {
       ['staged','processing'].includes(t.activity?.state)&&t.activity.completed_pages>0&&
       now-Date.parse(t.activity.checked_at||'')<=7*60_000&&
       now-Date.parse(t.activity?.last_completed_page_at||'')<BOOK_SILENCE_MS);
-    return {target_books:this.bookConcurrency,productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
+    const target=Object.values(this.deviceSettings).reduce((sum,item)=>sum+item.book_slots,0);
+    return {target_books:target,productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
   }
   async closeRetiredBookChats() {
     return this.#run(async()=>{

@@ -61,6 +61,8 @@ function isValidBase(raw) {
 async function showVersion() {
   const info=await chrome.runtime.sendMessage({type:'GET_VERSION'});
   if(!info || info.error) throw new Error(info?.error || 'Версия недоступна');
+  $('deviceName').textContent=info.device_name || 'не зарегистрирован';
+  $('deviceCapacity').textContent=Number.isInteger(info.book_slots) ? ' · '+info.book_slots+' слотов РКБ' : '';
   $('activeRevision').textContent=info.active_revision || 'не подтверждена';
   $('installedRevision').textContent=info.installed_revision || 'не определена';
   $('manifestVersion').textContent=info.manifest_version || '—';

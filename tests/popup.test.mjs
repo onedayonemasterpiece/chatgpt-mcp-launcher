@@ -8,7 +8,7 @@ const html=await readFile(new URL('../extension/popup.html',import.meta.url),'ut
 
 test('popup requests Chrome match-pattern without port, preserves exact fetch origin',async()=>{
  const elements=new Map();
- for(const id of ['url','device','token','enabled','save','poll','status','refresh','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','updateNow']){
+ for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','updateNow']){
    elements.set(id,{value:'',checked:false,disabled:false,textContent:'',handlers:{},
      addEventListener(event,fn){this.handlers[event]=fn;}});
  }
@@ -25,7 +25,8 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
      if(msg.type==='GET_UPDATE_STATUS') return manualUpdater;
      if(msg.type==='GET_VERSION') return {
        active_revision:runningRevision,installed_revision:installedRevision,
-       manifest_version:'0.2.0',runtime_integrity:'ok',
+       manifest_version:'0.4.0',runtime_integrity:'ok',
+       device_name:'Маяк',book_slots:11,
        updater:manualUpdater,
        last_heartbeat_at:'2026-10-21T13:01:00Z'
      };
@@ -46,6 +47,8 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
  assert.match(popup('status').textContent,/Настройки сохранены/);
  assert.equal(popup('activeRevision').textContent,'a'.repeat(40));
  assert.equal(popup('installedRevision').textContent,'a'.repeat(40));
+ assert.equal(popup('deviceName').textContent,'Маяк');
+ assert.equal(popup('deviceCapacity').textContent,' · 11 слотов РКБ');
  popup('url').value='https://relay.example.org:8443/path';
  await popup('save').handlers.click();
  assert.equal(requests[1],'https://relay.example.org/*');
