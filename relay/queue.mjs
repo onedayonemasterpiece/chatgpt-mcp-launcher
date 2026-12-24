@@ -890,13 +890,13 @@ export class FileQueue {
   }
   #goalPrompt(goal,lane) {
     return [
-      goal.prompt??goal.goal_ref,
+      goal.goal_prompt??goal.goal_ref,
       'Служебное Launcher: постоянная цель '+goal.goal_id+', дорожка '+lane.id+'. Для завершения этого окна вызови chatgpt_report со status="done" и кратким результатом. Передай goal_done=true только когда вся цель в этой дорожке полностью выполнена по заданному тексту; иначе goal_done=false.'
     ].join('\n\n');
   }
   #goalPublic(goal) {
     if(!goal)return null;
-    return {goal_id:goal.goal_id,prompt:goal.prompt??goal.goal_ref,interval_minutes:goal.interval_minutes,
+    return {goal_id:goal.goal_id,goal_prompt:goal.goal_prompt??goal.goal_ref,interval_minutes:goal.interval_minutes,
       device_id:goal.device_id,enabled:goal.enabled,state:goal.state,created_at:goal.created_at,
       updated_at:goal.updated_at,done_at:goal.done_at||null,
       lanes:goal.lanes.map(lane=>({id:lane.id,name:lane.name||null,run_count:lane.run_count||0,
@@ -909,7 +909,7 @@ export class FileQueue {
     return this.#run(async()=>{
       const goalId=requireString(args.goal_id,'goal_id',40);
       if(!/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(goalId))throw Error('goal_id must be a short alphanumeric id');
-      const prompt=requireString(args.prompt,'prompt',28000);
+      const goalPrompt=requireString(args.goal_prompt,'goal_prompt',28000);
       const interval=args.interval_minutes??30;
       if(typeof interval!=='number'||interval<1||interval>1440)throw Error('interval_minutes must be 1-1440');
       const deviceId=args.device_id||'desktop';
@@ -939,7 +939,7 @@ export class FileQueue {
       });
       const goal=old||{goal_id:goalId,created_at:iso(now),lanes:[]};
       const allDone=lanes.length>0&&lanes.every(lane=>lane.done_at);
-      Object.assign(goal,{prompt,interval_minutes:interval,device_id:deviceId,
+      Object.assign(goal,{goal_prompt:goalPrompt,interval_minutes:interval,device_id:deviceId,
         enabled,state:allDone?'done':enabled?'active':'paused',
         updated_at:iso(now),lanes,done_at:allDone?(goal.done_at||iso(now)):null});
       delete goal.goal_ref;
