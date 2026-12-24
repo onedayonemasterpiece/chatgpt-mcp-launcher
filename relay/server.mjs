@@ -21,7 +21,7 @@ const INSTRUCTIONS = [
   '5. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
   'Events: subscribe to chatgpt_launcher.job_update to be woken when a job finishes, is blocked/failed/needs review/expired, its tab is closed, or the agent goes silent. execution separates work from delivery: awaiting_confirmation, started, progress, page_completed (read-only observation, not model done), done, failed, unconfirmed (no confirmation).',
   'Coordination (optional reminder): chatgpt_coordination_set(goal, min_agents, idle_minutes) and subscribe to chatgpt_launcher.coordination_reminder; you are reminded while fewer agents than min_agents report started/progress for longer than idle_minutes. Pause only with a reason and a duration; close it explicitly when the whole work is done or cancelled.',
-  'Persistent goals: chatgpt_goal_set(goal_id, goal_ref, interval_minutes, lanes) starts the first NEW chat immediately for each lane and repeats on this existing minute tick until every lane reports goal_done=true. Each window reads the linked project goal contract and saved checkpoints; ordinary chatgpt_report(done) ends only that window. After a successor chat is really delivered, the relay queues safe closure of earlier chats in that same lane; a tab still answering or holding a draft stays open.',
+  'Persistent goals: chatgpt_goal_set(goal_id, goal_prompt, interval_minutes, lanes) starts the first NEW chat immediately for each lane and repeats on this existing minute tick until every lane reports goal_done=true. Each window reads the linked project goal contract and saved checkpoints; ordinary chatgpt_report(done) ends only that window. After a successor chat is really delivered, the relay queues safe closure of earlier chats in that same lane; a tab still answering or holding a draft stays open.',
   'A job that sent nothing (blocked/expired/failed) is repeated with chatgpt_retry(job_id): exact same prompt, same chat.',
   'Rules: each result has next_step; follow it. Give every start/continue a unique request_id, reuse it for a lost response. Continuation count changes only once on confirmed delivery, not on queued/blocked attempts. Never continue/handoff an active or uncertain job (needs_review/unconfirmed): first reconcile it, never blind retry. Ordinary start/continue jobs do not close predecessor tabs; persistent goal lanes close only their own predecessor chats after a successor URL is confirmed. Jobs stuck queued: check chatgpt_device_status.',
 ].join('\n');
@@ -98,12 +98,12 @@ const TOOL_LIST = [
     inputSchema:{type:'object',properties:{reason:{type:'string',maxLength:300}},additionalProperties:false},
   },
   {
-    name:'chatgpt_goal_set',description:'Register or update one durable project goal. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes using the existing minute tick until that lane reports goal_done=true. Project goal_ref is the source of truth; repeated windows recover from project files rather than previous chat state. Multiple lane IDs are supported for later parallel work.',
-    inputSchema:{type:'object',properties:{goal_id:{type:'string',minLength:1,maxLength:40},goal_ref:{type:'string',minLength:8,maxLength:2000},
+    name:'chatgpt_goal_set',description:'Register or update one durable goal using its plain-text goal_prompt. The supplied text is inserted unchanged into every window; the relay adds only lane identity and completion reporting. Independent goals can contain entirely different prompts. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes until that lane reports goal_done=true.',
+    inputSchema:{type:'object',properties:{goal_id:{type:'string',minLength:1,maxLength:40},goal_prompt:{type:'string',minLength:1,maxLength:28000,description:'Plain-text goal/task prompt. Inserted unchanged into every recurring window.'},
       interval_minutes:{type:'number',minimum:1,maximum:1440,description:'Default 30.'},enabled:{type:'boolean',description:'Default true; false pauses this goal.'},device_id:COMMON.device_id,
       lanes:{type:'array',minItems:1,maxItems:20,items:{type:'object',properties:{id:{type:'string',minLength:1,maxLength:20},name:{type:'string',maxLength:120},
         initial_chat_url:{type:'string',description:'Optional earlier conversation in this lane; the relay closes it after a real successor is delivered.'}},required:['id'],additionalProperties:false}}},
-      required:['goal_id','goal_ref','lanes'],additionalProperties:false},
+      required:['goal_id','goal_prompt','lanes'],additionalProperties:false},
   },
   {
     name:'chatgpt_goal_status',description:'Read the durable goal, its lanes, completion state, next scheduled launch and latest job IDs. Omit goal_id to list all goals.',
