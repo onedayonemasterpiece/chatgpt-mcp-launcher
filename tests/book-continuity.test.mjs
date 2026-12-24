@@ -81,7 +81,7 @@ test('book power follows complete TEXT/SEM growth, not launches or status traffi
   await sample(0);assert.equal(f.q.bookPower().productive_books,0);
   await sample(0,4);assert.equal(f.q.bookPower().productive_books,0,'TEXT alone is not complete');
   await sample(4);assert.equal(f.q.bookPower().productive_books,1);
-  assert.equal(f.q.bookPower().target_books,10);
+  assert.equal(f.q.bookPower().target_books,11);
   f.advance(20*60_000+1);await sample(4);
   assert.equal(f.q.bookPower().productive_books,0,'status refresh does not renew page production');
   const notices=f.q.pendingBookNotices().filter(n=>n.kind==='no_progress');
@@ -135,7 +135,7 @@ test('a legacy device cycle preserves independent work start and rest for every 
 });
 
 
-async function fixture(t,{random=Math.random,bookConcurrency=10,bookWorkMs}={}) {
+async function fixture(t,{random=Math.random,bookConcurrency=11,bookWorkMs}={}) {
   const dir=await mkdtemp(join(tmpdir(),'launcher-book-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,'queue.json');
@@ -697,23 +697,23 @@ test('one ingestion belongs to at most one live list, including its future books
 });
 
 
-test('the owner queue accepts ten independent book slots and rejects a larger capacity',async t=>{
-  for(const capacity of [5,10]) {
+test('the owner queue accepts up to eleven independent book slots and rejects a larger capacity',async t=>{
+  for(const capacity of [5,10,11]) {
     const f=await fixture(t,{bookConcurrency:capacity});
     assert.equal(f.q.bookConcurrency,capacity);
   }
-  assert.throws(()=>new FileQueue('unused',{}, {bookConcurrency:11}),/book concurrency must be0–10/);
-  const f=await fixture(t,{bookConcurrency:10});
-  const ids=Array.from({length:11},(_,index)=>
+  assert.throws(()=>new FileQueue('unused',{}, {bookConcurrency:12}),/book concurrency must be0–11/);
+  const f=await fixture(t,{bookConcurrency:11});
+  const ids=Array.from({length:12},(_,index)=>
     'aaaaaaaa-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'));
   const jobs=[];
   for(let index=0;index<ids.length;index++)
     jobs.push(await f.start([{ingestion_id:ids[index]}],'capacity-'+index));
-  assert.deepEqual(f.q.activeBooks().map(book=>book.ingestion_id),ids.slice(0,10));
-  assert.equal(f.q.activeBooks().length,10);
-  assert.equal(f.q.status(jobs[10].job_id).book_task.state,'active',
-    'the eleventh durable task waits without being merged into another book');
-  assert.equal(f.q.bookPower().target_books,10);
+  assert.deepEqual(f.q.activeBooks().map(book=>book.ingestion_id),ids.slice(0,11));
+  assert.equal(f.q.activeBooks().length,11);
+  assert.equal(f.q.status(jobs[11].job_id).book_task.state,'active',
+    'the twelfth durable task waits without being merged into another book');
+  assert.equal(f.q.bookPower().target_books,11);
 });
 
 test('RKB failed/blocker completes a one-book list with error; processing/wait never means stale',async t=>{
@@ -1311,7 +1311,7 @@ test('a single refusal is retried once; progress after the retry keeps the book 
   assert.equal(f.q.pendingBookNotices().length,0);
 });
 
-for(const slots of [1,5,10])test(`${slots} independent RKB book slots preserve the waiting queue`,async t=>{
+for(const slots of [1,5,10,11])test(`${slots} independent RKB book slots preserve the waiting queue`,async t=>{
   const f=await fixture(t,{bookConcurrency:slots});const tasks=[];
   const ids=Array.from({length:slots+1},(_,n)=>
     'aaaaaaaa-bbbb-4ccc-8ddd-'+String(n+1).padStart(12,'0'));
@@ -1563,14 +1563,14 @@ test('a legacy no-progress failed task is reactivated in place after one discove
     last_operation_at:new Date(f.now()-61*60_000).toISOString()}]})).queued,0);
 });
 
-test('the default queue keeps ten distinct ingestion IDs in ten independent slots',async t=>{
+test('the default queue keeps eleven distinct ingestion IDs in eleven independent slots',async t=>{
   const f=await fixture(t);
-  const ids=Array.from({length:10},(_,index)=>
+  const ids=Array.from({length:11},(_,index)=>
     'bbbbbbbb-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'));
   for(let index=0;index<ids.length;index++)
     await f.start([{ingestion_id:ids[index]}],'default-capacity-'+index);
   assert.deepEqual(f.q.activeBooks().map(book=>book.ingestion_id),ids);
-  assert.equal(f.q.bookPower().target_books,10);
+  assert.equal(f.q.bookPower().target_books,11);
 });
 
 test('eight-minute handoff ignores status polls, but waits for fresh model progress and TEXT+SEM growth',async t=>{
