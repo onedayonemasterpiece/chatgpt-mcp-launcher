@@ -10,7 +10,7 @@ const DEVICE='d'.repeat(32);
 const CHAT_OLD='https://chatgpt.com/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CHAT_ONE='https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const CHAT_TWO='https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-const GOAL_REF='https://github.com/example/project/blob/main/GOAL.yaml';
+const GOAL_PROMPT='Прочитай журнал проекта, продолжи следующий незавершённый шаг и сохрани проверенный результат.';
 
 async function fixture(t) {
   const dir=await mkdtemp(join(tmpdir(),'launcher-goal-'));
@@ -22,27 +22,24 @@ async function fixture(t) {
   return {queue,file,advance(ms){now+=ms;},now:()=>now};
 }
 
-test('persistent goal prompt is contract-driven and contains no foreign project defaults',async t=>{
+test('persistent goal_prompt text is inserted unchanged',async t=>{
   const f=await fixture(t);
-  const goalRef='https://github.com/example/project/blob/work/PROJECT_GOAL.md';
+  const goalText='Сначала прочитай мой журнал. Затем выполни следующий незавершённый шаг из него. Не запускай другие проекты.';
   const configured=await f.queue.goalSet({
-    goal_id:'independent-project-audit',goal_ref:goalRef,interval_minutes:45,lanes:[{id:'review'}]
+    goal_id:'independent-project-audit',goal_prompt:goalText,interval_minutes:45,lanes:[{id:'review'}]
   });
   const first=await f.queue.claim('desktop');
   assert.equal(first.id,configured.lanes[0].last_job_id);
-  const prompt=first.own_text.split(' (Служебное:')[0];
-
-  assert.ok(prompt.includes(goalRef),'the exact project contract is passed to the window');
-  assert.ok(prompt.includes('Рабочая дорожка: review'));
-  assert.match(prompt,/порядок чтения, правила памяти, границы и критерии, определённые контрактом именно этой цели/);
-  assert.match(prompt,/канонических источниках, определённых контрактом проекта/);
-  assert.doesNotMatch(prompt,/Hippel|Гиппеля|progress\.yaml|saved parts|Worklog\/журнал|Handoff\/текущее общее состояние|\bmain\b/i);
+  assert.ok(first.own_text.startsWith(goalText+'\\n\\n'),'the owner-provided text is inserted verbatim');
+  assert.match(first.own_text,/постоянная цель independent-project-audit, дорожка review/);
+  assert.match(first.own_text,/goal_done=true только когда вся цель в этой дорожке полностью выполнена/);
+  assert.doesNotMatch(first.own_text,/Hippel|Гиппеля|progress\\.yaml|saved parts|Worklog\\/журнал|Handoff\\/текущее общее состояние|\\bmain\\b/i);
 });
 
 test('serial goal keeps launching on cadence, closes predecessors safely, and stops only on goal_done',async t=>{
   const f=await fixture(t);
   const configured=await f.queue.goalSet({
-    goal_id:'hippel-ru',goal_ref:GOAL_REF,interval_minutes:30,
+    goal_id:'serial-goal',goal_prompt:GOAL_PROMPT,interval_minutes:30,
     lanes:[{id:'main',initial_chat_url:CHAT_OLD}]
   });
   assert.equal(configured.state,'active');
@@ -51,13 +48,13 @@ test('serial goal keeps launching on cadence, closes predecessors safely, and st
   const first=await f.queue.claim('desktop');
   assert.equal(first.id,firstId);
   assert.equal(first.action,'start','every goal window starts in a fresh chat');
-  assert.match(first.own_text, new RegExp(GOAL_REF.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+  assert.match(first.own_text, new RegExp(GOAL_PROMPT.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
   await f.queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
   await f.queue.modelReport({job_id:first.id,status:'started',summary:'working on saved checkpoint'});
 
   f.advance(30*60_000);
   await f.queue.tick();
-  const afterCadence=f.queue.goalStatus('hippel-ru');
+  const afterCadence=f.queue.goalStatus('serial-goal');
   const secondId=afterCadence.lanes[0].last_job_id;
   assert.notEqual(secondId,firstId,'a running predecessor does not block the next interval');
   const second=await f.queue.claim('desktop');
@@ -83,17 +80,17 @@ test('serial goal keeps launching on cadence, closes predecessors safely, and st
   await f.queue.report('desktop',{job_id:closeRetry.id,status:'closed',chat_url:closeRetry.chat_url});
 
   await f.queue.modelReport({job_id:second.id,status:'done',summary:'The whole goal is complete and verified in the project.',goal_done:true});
-  assert.equal(f.queue.goalStatus('hippel-ru').state,'done');
+  assert.equal(f.queue.goalStatus('serial-goal').state,'done');
   f.advance(2*60*60_000);
   await f.queue.tick();
-  const remaining=f.queue.goalStatus('hippel-ru');
+  const remaining=f.queue.goalStatus('serial-goal');
   assert.equal(remaining.state,'done');
   assert.equal(remaining.lanes[0].run_count,2,'goal_done prevents a third window');
 });
 
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{
   const f=await fixture(t);
-  const goal=await f.queue.goalSet({goal_id:'parallel-example',goal_ref:GOAL_REF,interval_minutes:30,
+  const goal=await f.queue.goalSet({goal_id:'parallel-example',goal_prompt:GOAL_PROMPT,interval_minutes:30,
     lanes:[{id:'translation'},{id:'review'}]});
   assert.equal(goal.lanes.length,2);
   const first=await f.queue.claim('desktop');
@@ -106,7 +103,7 @@ test('multi-lane goal becomes done only after every lane reports completion',asy
   assert.equal(f.queue.goalStatus('parallel-example').state,'active');
   await f.queue.modelReport({job_id:second.id,status:'done',goal_done:true,summary:'Review lane complete'});
   assert.equal(f.queue.goalStatus('parallel-example').state,'done');
-  const extended=await f.queue.goalSet({goal_id:'parallel-example',goal_ref:GOAL_REF,interval_minutes:30,
+  const extended=await f.queue.goalSet({goal_id:'parallel-example',goal_prompt:GOAL_PROMPT,interval_minutes:30,
     lanes:[{id:'translation'},{id:'review'},{id:'pdf'}]});
   assert.equal(extended.state,'active','adding a new lane reopens the goal');
   assert.equal(extended.done_at,null);
@@ -115,7 +112,7 @@ test('multi-lane goal becomes done only after every lane reports completion',asy
 
 test('goal configuration and next launch survive a Relay restart',async t=>{
   const f=await fixture(t);
-  const first=await f.queue.goalSet({goal_id:'durable-goal',goal_ref:GOAL_REF,interval_minutes:30,lanes:[{id:'main'}]});
+  const first=await f.queue.goalSet({goal_id:'durable-goal',goal_prompt:GOAL_PROMPT,interval_minutes:30,lanes:[{id:'main'}]});
   const firstId=first.lanes[0].last_job_id;
   const restarted=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});
   await restarted.initialize();
@@ -151,13 +148,13 @@ test('MCP goal_set and goal_status configure and expose the durable goal',async 
     return JSON.parse(body.result.content[0].text);
   }
   const created=await call('chatgpt_goal_set',{
-    goal_id:'mcp-goal',goal_ref:GOAL_REF,interval_minutes:30,lanes:[{id:'main'}]
+    goal_id:'mcp-goal',goal_prompt:GOAL_PROMPT,interval_minutes:30,lanes:[{id:'main'}]
   });
   assert.equal(created.goal_id,'mcp-goal');
   assert.equal(created.state,'active');
   assert.ok(created.lanes[0].last_job_id);
   const status=await call('chatgpt_goal_status',{goal_id:'mcp-goal'});
-  assert.equal(status.goal_ref,GOAL_REF);
+  assert.equal(status.goal_prompt,GOAL_PROMPT);
   assert.equal(status.lanes[0].last_job_id,created.lanes[0].last_job_id);
 });
 
@@ -167,7 +164,7 @@ test('goal_done cannot be reported by an ordinary job or by a non-done status',a
   await assert.rejects(()=>f.queue.modelReport({job_id:ordinary.job_id,status:'done',goal_done:true}),
     /goal_done=true requires a done report for a goal window/);
   await f.queue.claim('desktop'); // drain the ordinary job queued above
-  const goal=await f.queue.goalSet({goal_id:'strict-signal',goal_ref:GOAL_REF,lanes:[{id:'main'}]});
+  const goal=await f.queue.goalSet({goal_id:'strict-signal',goal_prompt:GOAL_PROMPT,lanes:[{id:'main'}]});
   const job=await f.queue.claim('desktop');
   assert.equal(job.id,goal.lanes[0].last_job_id);
   await assert.rejects(()=>f.queue.modelReport({job_id:job.id,status:'started',goal_done:true}),
