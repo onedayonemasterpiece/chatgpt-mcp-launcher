@@ -15,7 +15,7 @@ const PLUGIN_URL = /^https:\/\/chatgpt\.com\/settings\/plugins-settings\/plugin_
 const JOB_HISTORY_TARGET = 500;
 const MAX_PROMPT = 30_000;
 const MAX_CONTINUATIONS = 5;
-const BOOK_CONCURRENCY = 10;
+const BOOK_CONCURRENCY = 11;
 const BOOK_WORK_MS = 8 * 60 * 60_000;
 const BOOK_REST_MS = 60 * 60_000;
 const BOOK_SILENCE_MS = 8 * 60_000;
@@ -204,7 +204,7 @@ export class FileQueue {
   // silenceMs: no report from the agent for this long after started/progress
   // means "unconfirmed"; confirmMs: the same for a sent prompt never confirmed.
   constructor(file, devices, {now=()=>Date.now(),random=Math.random,silenceMs=30*60_000,confirmMs=10*60_000,seal=null,bookConcurrency=BOOK_CONCURRENCY,bookWorkMs=BOOK_WORK_MS}={}) {
-    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>10)throw Error('book concurrency must be0–10');
+    if(!Number.isInteger(bookConcurrency)||bookConcurrency<0||bookConcurrency>11)throw Error('book concurrency must be0–11');
     this.bookConcurrency=bookConcurrency;
     this.file = file;
     this.devices = devices;
