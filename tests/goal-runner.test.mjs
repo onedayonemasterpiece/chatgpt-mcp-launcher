@@ -22,6 +22,28 @@ async function fixture(t) {
   return {queue,file,advance(ms){now+=ms;},now:()=>now};
 }
 
+test('persistent goal prompt restores project memory first without foreign project defaults',async t=>{
+  const f=await fixture(t);
+  const goalRef='https://github.com/example/project/blob/work/HANDOFF.md';
+  const configured=await f.queue.goalSet({
+    goal_id:'rkb-comments',goal_ref:goalRef,interval_minutes:20,lanes:[{id:'comments'}]
+  });
+  const first=await f.queue.claim('desktop');
+  assert.equal(first.id,configured.lanes[0].last_job_id);
+  const prompt=first.own_text.split(' (Служебное:')[0];
+
+  const journal=prompt.indexOf('Worklog/журнал →');
+  const handoff=prompt.indexOf('Handoff/текущее общее состояние →');
+  const contract=prompt.indexOf('→ контракт цели →');
+  const evidence=prompt.indexOf('→ только связанные с ним evidence');
+  assert.ok(journal>=0,'the prompt starts by restoring the durable journal');
+  assert.ok(handoff>journal,'the Handoff follows the journal');
+  assert.ok(contract>handoff,'the goal contract follows project memory');
+  assert.ok(evidence>contract,'linked evidence follows the contract');
+  assert.ok(prompt.includes(goalRef));
+  assert.doesNotMatch(prompt,/Hippel|Гиппеля|progress\.yaml|saved parts|\bmain\b/i);
+});
+
 test('serial goal keeps launching on cadence, closes predecessors safely, and stops only on goal_done',async t=>{
   const f=await fixture(t);
   const configured=await f.queue.goalSet({
