@@ -943,7 +943,7 @@ export class FileQueue {
         enabled,state:allDone?'done':enabled?'active':'paused',
         updated_at:iso(now),lanes,done_at:allDone?(goal.done_at||iso(now)):null});
       delete goal.goal_ref;
-       if(!old)this.#state.goals.push(goal);
+      if(!old)this.#state.goals.push(goal);
       if(goal.state==='active')await this.#driveGoals(now);
       await this.#save();
       return this.#goalPublic(goal);
