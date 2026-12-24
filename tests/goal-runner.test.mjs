@@ -30,10 +30,12 @@ test('persistent goal_prompt text is inserted unchanged',async t=>{
   });
   const first=await f.queue.claim('desktop');
   assert.equal(first.id,configured.lanes[0].last_job_id);
-  assert.ok(first.own_text.startsWith(goalText+'\\n\\n'),'the owner-provided text is inserted verbatim');
+  assert.ok(first.own_text.startsWith(goalText+'\n\n'),'the owner-provided text is inserted verbatim');
   assert.match(first.own_text,/постоянная цель independent-project-audit, дорожка review/);
   assert.match(first.own_text,/goal_done=true только когда вся цель в этой дорожке полностью выполнена/);
-  assert.doesNotMatch(first.own_text,/Hippel|Гиппеля|progress\\.yaml|saved parts|Worklog\\/журнал|Handoff\\/текущее общее состояние|\\bmain\\b/i);
+  for (const foreignText of ['Hippel','Гиппеля','progress.yaml','saved parts','Worklog/журнал','Handoff/текущее общее состояние','main']) {
+    assert.ok(!first.own_text.includes(foreignText), 'foreign text not injected: '+foreignText);
+  }
 });
 
 test('serial goal keeps launching on cadence, closes predecessors safely, and stops only on goal_done',async t=>{
