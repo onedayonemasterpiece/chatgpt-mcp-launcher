@@ -890,20 +890,13 @@ export class FileQueue {
   }
   #goalPrompt(goal,lane) {
     return [
-      'Это очередное рабочее окно постоянной цели «'+goal.goal_id+'».',
-      'Единственный актуальный контракт этой цели и критерии готовности: '+goal.goal_ref,
-      'Рабочая дорожка: '+lane.id+'.',
-      'Сначала восстанови актуальное состояние проекта и выполни порядок чтения, правила памяти, границы и критерии, определённые контрактом именно этой цели и его каноническими источниками. Этот контракт — источник истины для того, что читать и делать в данном проекте.',
-      'Не начинай с общего поиска инструментов, репозиториев или сред, если контракт уже определяет нужный маршрут. Не подменяй сохранённое состояние памятью предыдущего чата, старыми статусами Launcher или предположениями.',
-      'Не переноси инструкции, файлы, ветки, рабочие каталоги или процессы из других проектов. Не предполагай название репозитория, ветку, среду, журнал, формат checkpoint или исполнительский маршрут: используй только то, что определено контрактом этой цели.',
-      'Продолжай следующий ещё не выполненный полезный шаг от последней подтверждённой границы. Не повторяй завершённое исследование и не дублируй уже выполняющиеся или неопределённые операции; следуй правилам продолжения из контракта.',
-      'Сохраняй результаты, решения и текущее состояние штатными средствами и в канонических источниках, определённых контрактом проекта. Не считай завершение своего окна завершением всей цели.',
-      'Перед завершением проверь критерии этой дорожки, заданные её контрактом. Вызови chatgpt_report для этого job_id со status="done" и кратким результатом. Передай goal_done=true только когда каждый критерий дорожки завершён и подтверждён; иначе goal_done=false.'
+      goal.prompt??goal.goal_ref,
+      'Служебное Launcher: постоянная цель '+goal.goal_id+', дорожка '+lane.id+'. Для завершения этого окна вызови chatgpt_report со status="done" и кратким результатом. Передай goal_done=true только когда вся цель в этой дорожке полностью выполнена по заданному тексту; иначе goal_done=false.'
     ].join('\n\n');
   }
   #goalPublic(goal) {
     if(!goal)return null;
-    return {goal_id:goal.goal_id,goal_ref:goal.goal_ref,interval_minutes:goal.interval_minutes,
+    return {goal_id:goal.goal_id,prompt:goal.prompt??goal.goal_ref,interval_minutes:goal.interval_minutes,
       device_id:goal.device_id,enabled:goal.enabled,state:goal.state,created_at:goal.created_at,
       updated_at:goal.updated_at,done_at:goal.done_at||null,
       lanes:goal.lanes.map(lane=>({id:lane.id,name:lane.name||null,run_count:lane.run_count||0,
@@ -916,7 +909,7 @@ export class FileQueue {
     return this.#run(async()=>{
       const goalId=requireString(args.goal_id,'goal_id',40);
       if(!/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(goalId))throw Error('goal_id must be a short alphanumeric id');
-      const goalRef=requireString(args.goal_ref,'goal_ref',2000);
+      const prompt=requireString(args.prompt,'prompt',28000);
       const interval=args.interval_minutes??30;
       if(typeof interval!=='number'||interval<1||interval>1440)throw Error('interval_minutes must be 1-1440');
       const deviceId=args.device_id||'desktop';
@@ -946,10 +939,11 @@ export class FileQueue {
       });
       const goal=old||{goal_id:goalId,created_at:iso(now),lanes:[]};
       const allDone=lanes.length>0&&lanes.every(lane=>lane.done_at);
-      Object.assign(goal,{goal_ref:goalRef,interval_minutes:interval,device_id:deviceId,
+      Object.assign(goal,{prompt,interval_minutes:interval,device_id:deviceId,
         enabled,state:allDone?'done':enabled?'active':'paused',
         updated_at:iso(now),lanes,done_at:allDone?(goal.done_at||iso(now)):null});
-      if(!old)this.#state.goals.push(goal);
+      delete goal.goal_ref;
+       if(!old)this.#state.goals.push(goal);
       if(goal.state==='active')await this.#driveGoals(now);
       await this.#save();
       return this.#goalPublic(goal);
