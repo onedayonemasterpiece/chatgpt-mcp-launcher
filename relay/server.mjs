@@ -9,16 +9,17 @@ const VERSION = '2025-11-25';
 // 2025-11-25 handshake; a client picks one with server/discover.
 const MODERN = '2026-07-28';
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
-const SERVER_INFO = {name:'chatgpt-local-chrome-launcher',version:'0.3.19'};
+const SERVER_INFO = {name:'chatgpt-local-chrome-launcher',version:'0.4.0'};
 const INSTRUCTIONS = [
   'Drives ChatGPT in the owner\'s own Chrome. Every action is a job: the call returns job_id at once, the browser does the work within seconds to a few minutes.',
   'Workflow:',
   '1. New conversation: chatgpt_start(prompt). Then call chatgpt_task_status(job_id) every ~20 s until status is no longer queued/claimed. On "sent" keep chat_id: it identifies this conversation from now on.',
   '2. Result: ChatGPT itself reports back through MCP. chatgpt_task_status(job_id) shows model_status (started, then done/failed) and model_summary. Fallback if it never reports: chatgpt_read_reply(chat_ref = chat_id). For needs_review or unconfirmed execution, use chatgpt_reconcile(job_id): read-only proof of the exact job marker and (if observable) its finished assistant reply. Page completion is separate from model done; no proof keeps uncertainty.',
   '3. Follow-up: chatgpt_continue(chat_ref = chat_id, prompt). The launcher permits at most FIVE delivered continuations per real chat_id; at count 5, or whenever an old count is unknown/missing/null, this call automatically creates ONE new ChatGPT chat with context. Follow the NEW chat_id in chatgpt_task_status. A new start begins at count 0.',
-  '4. Lost a chat_id: chatgpt_list_chats.',
+  '4. When two Chrome profiles are connected, choose the target with launcher="Маяк" or launcher="Фрегат" on any new/open/read/close request. Omit launcher for the primary device Маяк. chatgpt_list_devices shows both profiles and their online/update/slot status. Each profile has its own device token; both ChatGPT accounts use the same MCP connection.',
+  '5. Lost a chat_id: chatgpt_list_chats.',
   'Autonomous RKB books: chatgpt_start(book: {books:[{ingestion_id, title}], continuation_prompt}) keeps an ordered list; each book title is required and appears in every prompt/status. RKB import activity (not ChatGPT/model) determines book finalization/blocker. Completion of a ChatGPT turn can start another turn; after RKB finalized/done the next book starts in a new chat. A retired predecessor tab is closed after its replacement is delivered and the old turn is released; tabs still answering remain open. Two replacement chats without RKB operations produce one factual Slack alert.',
-  '5. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
+  '6. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
   'Events: subscribe to chatgpt_launcher.job_update to be woken when a job finishes, is blocked/failed/needs review/expired, its tab is closed, or the agent goes silent. execution separates work from delivery: awaiting_confirmation, started, progress, page_completed (read-only observation, not model done), done, failed, unconfirmed (no confirmation).',
   'Coordination (optional reminder): chatgpt_coordination_set(goal, min_agents, idle_minutes) and subscribe to chatgpt_launcher.coordination_reminder; you are reminded while fewer agents than min_agents report started/progress for longer than idle_minutes. Pause only with a reason and a duration; close it explicitly when the whole work is done or cancelled.',
   'Persistent goals: chatgpt_goal_set(goal_id, goal_prompt, interval_minutes, lanes) stores the caller-supplied goal as plain text and inserts it unchanged into each new window. Relay adds only lane identity and completion reporting; different goals can contain different prompt text. A new chat starts immediately for each lane and repeats at interval_minutes until that lane reports goal_done=true.',
@@ -28,7 +29,8 @@ const INSTRUCTIONS = [
 const CHAT_REF = {type:'string',description:'Which conversation: the chat_id from chatgpt_task_status or chatgpt_list_chats (preferred), a full https://chatgpt.com/c/... URL, or the job_id that created the chat.'};
 const CHAT_URL = {type:'string',description:'Alternative to chat_ref: full https://chatgpt.com/c/... URL. Pass chat_ref or chat_url, not both.'};
 const COMMON = {
-  device_id: {type:'string',description:'Leave unset (default desktop).'},
+  device_id: {type:'string',description:'Optional technical device ID (desktop or fregat).'},
+  launcher: {type:'string',description:'Choose the Chrome profile by name: "Маяк" or "Фрегат". Omit to use the primary profile Маяк.'},
   request_id: {type:'string',description:'Your unique ID for this action, e.g. a UUID. Repeating a call with the same request_id returns the same job instead of acting twice: use it after a timeout or lost response.'},
 };
 const PROPS = {
@@ -69,7 +71,7 @@ const TOOL_LIST = [
   },
   {
     name:'chatgpt_list_chats',description:'Known ChatGPT conversations with chat_id/url, persistent continuation_count (0..5, null for legacy unknown), and previous_chat_url/successor_chat_url when a new chat was created. No message text. Never infer unknown counts from old jobs.',
-    inputSchema:{type:'object',properties:{limit:{type:'integer',minimum:1,maximum:50,description:'Default 20.'},device_id:COMMON.device_id},additionalProperties:false},
+    inputSchema:{type:'object',properties:{limit:{type:'integer',minimum:1,maximum:50,description:'Default 20.'},device_id:COMMON.device_id,launcher:COMMON.launcher},additionalProperties:false},
   },
   {
     name:'chatgpt_retry',description:'Retry a job proven not sent (blocked/expired/failed) with its stored exact prompt and original chat reference; the five-continuation/legacy rollover policy still applies, so it may open a NEW chat. Refused if unknown needs_review, model-confirmed, or fallback already started; never duplicate a sent task.',
@@ -100,7 +102,7 @@ const TOOL_LIST = [
   {
     name:'chatgpt_goal_set',description:'Register or update one durable goal using its plain-text goal_prompt. The supplied text is inserted unchanged into every window; the relay adds only lane identity and completion reporting. Independent goals can contain entirely different prompts. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes until that lane reports goal_done=true.',
     inputSchema:{type:'object',properties:{goal_id:{type:'string',minLength:1,maxLength:40},goal_prompt:{type:'string',minLength:1,maxLength:28000,description:'Plain-text goal/task prompt. Inserted unchanged into every recurring window.'},
-      interval_minutes:{type:'number',minimum:1,maximum:1440,description:'Default 30.'},enabled:{type:'boolean',description:'Default true; false pauses this goal.'},device_id:COMMON.device_id,
+      interval_minutes:{type:'number',minimum:1,maximum:1440,description:'Default 30.'},enabled:{type:'boolean',description:'Default true; false pauses this goal.'},device_id:COMMON.device_id,launcher:COMMON.launcher,
       lanes:{type:'array',minItems:1,maxItems:20,items:{type:'object',properties:{id:{type:'string',minLength:1,maxLength:20},name:{type:'string',maxLength:120},
         initial_chat_url:{type:'string',description:'Optional earlier conversation in this lane; the relay closes it after a real successor is delivered.'}},required:['id'],additionalProperties:false}}},
       required:['goal_id','goal_prompt','lanes'],additionalProperties:false},
@@ -114,8 +116,12 @@ const TOOL_LIST = [
     inputSchema:{type:'object',properties:{job_id:{type:'string',description:'job_id quoted in the prompt.'},status:{type:'string',enum:['started','progress','done','failed','blocked']},summary:{type:'string',maxLength:20000,description:'Short progress note, result (done), reason (failed), or for blocked: exactly which decision is needed and from whom.'},failure_kind:{type:'string',enum:['client_safety_rejection'],description:'Only for status=blocked on a book task after an explicit OpenAI client-side tool safety rejection before the RKB handler. Provide the exact refusal in summary; never infer from ordinary errors.'},goal_done:{type:'boolean',description:'For a persistent goal window only: true means every criterion for the entire lane is complete and verified in the project. This stops further starts only when all lanes are done.'}},required:['job_id','status'],additionalProperties:false},
   },
   {
-    name:'chatgpt_device_status', description:'Diagnostics: whether the owner\'s Chrome is online and accepting commands, and which launcher version it runs. Use when jobs stay queued.',
-    inputSchema:{type:'object',properties:{device_id:COMMON.device_id},additionalProperties:false},
+    name:'chatgpt_device_status', description:'Diagnostics for one named Chrome profile: connection, loaded/installed revision, updater result and book slots. Use launcher="Маяк" or "Фрегат"; omit for Маяк.',
+    inputSchema:{type:'object',properties:{device_id:COMMON.device_id,launcher:COMMON.launcher},additionalProperties:false},
+  },
+  {
+    name:'chatgpt_list_devices',description:'List both connected Chrome profiles with display names, online state, loaded/installed revisions and RKB book slots.',
+    inputSchema:{type:'object',properties:{},additionalProperties:false},
   },
 ];
 
@@ -127,6 +133,9 @@ function equalSecrets(expected, actual) {
 function token(req) {
   const authorization = req.headers.authorization || '';
   return authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+}
+function deviceToken(value) {
+  return typeof value==='string' ? value : value&&typeof value==='object' ? value.token : null;
 }
 function send(res, status, json, headers = {}) {
   res.writeHead(status, { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff', ...headers });
@@ -227,11 +236,26 @@ function slackBookNotifierFromEnv() {
 export async function makeRelay({file, mcpToken, devices, sender=webhookSender(), queueOptions={}, deliveryMs=1000, tickMs=60_000,
   bookActivityReader=bookActivityReaderFromEnv(),bookNotifier=slackBookNotifierFromEnv()}) {
   if (typeof mcpToken !== 'string' || mcpToken.length < 24) throw new Error('MCP token must have >= 24 characters');
-  if (!devices || Object.keys(devices).length===0 || Object.values(devices).some(t => typeof t !== 'string' || t.length < 24)) {
-    throw new Error('Configure device token(s) (>= 24 characters)');
-  }
+  if (!devices || Object.keys(devices).length===0 || Object.values(devices).some(value=>{
+    const secret=deviceToken(value);
+    return typeof secret!=='string'||secret.length<24;
+  })) throw new Error('Configure device token(s) (>= 24 characters)');
   const queue = new FileQueue(file, devices, {seal:sealer(mcpToken),...queueOptions});
   await queue.initialize();
+  const defaultDevice=Object.hasOwn(devices,'desktop')?'desktop':Object.keys(devices)[0];
+  const selectDevice=(args={})=>{
+    const requested=args.launcher??args.device_id??defaultDevice;
+    if(typeof requested!=='string')throw Error('launcher must be a device ID or display name');
+    const needle=requested.trim().toLocaleLowerCase('ru');
+    const match=Object.entries(devices).find(([id,raw])=>id.toLocaleLowerCase('ru')===needle||
+      String(raw&&typeof raw==='object'?raw.name||id:id).toLocaleLowerCase('ru')===needle);
+    if(!match)throw Error('Unknown launcher: '+requested);
+    if(args.launcher!==undefined&&args.device_id!==undefined&&
+      String(args.device_id).trim().toLocaleLowerCase('ru')!==match[0].toLocaleLowerCase('ru')&&
+      String(devices[args.device_id]?.name||args.device_id).toLocaleLowerCase('ru')!==needle)
+      throw Error('launcher and device_id select different devices');
+    return match[0];
+  };
   // Book tasks share the existing queue and relay timer; no external driver.
   let bookTicking=false,bookPolledAt=0;
   async function relayTick() {
@@ -336,37 +360,45 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
           try {
             let value;
             if (name==='chatgpt_device_status') {
-              value=queue.deviceStatus(args.device_id || 'desktop');
+              value=queue.deviceStatus(selectDevice(args));
+            } else if (name==='chatgpt_list_devices') {
+              value=queue.listDevices();
             } else if (name==='chatgpt_task_status') {
               if (!args.job_id) throw new Error('job_id is required');
               value=queue.status(args.job_id);
               if (!value) throw new Error('Job not found');
             } else if(name==='chatgpt_list_chats') {
-              value=queue.listChats(args.device_id||'desktop',args.limit||20);
+              value=queue.listChats(selectDevice(args),args.limit||20);
             } else if (name==='chatgpt_start'||name==='chatgpt_continue'||name==='chatgpt_open') {
-              value=await queue.enqueue({...args,action:name==='chatgpt_start'?'start':name==='chatgpt_open'?'open':'continue'});
+              const deviceId=selectDevice(args);
+              value=await queue.enqueue({...args,device_id:deviceId,
+                action:name==='chatgpt_start'?'start':name==='chatgpt_open'?'open':'continue'});
             } else if (name==='chatgpt_reconcile') {
               if(!args.job_id) throw new Error('job_id is required');
-              value=await queue.reconcile(args.job_id,args.request_id,args.device_id||'desktop');
+              const context=queue.jobContext(args.job_id);
+              if(!context)throw new Error('Job not found');
+              value=await queue.reconcile(args.job_id,args.request_id,context.device_id);
             } else if (name==='chatgpt_retry') {
               if(!args.job_id) throw new Error('job_id is required');
               value=await queue.retry(args.job_id,args.request_id);
             } else if (name==='chatgpt_refresh_plugin_tools') {
-              value=await queue.enqueue({...args,action:'refresh_tools'});
-            } else if (name==='chatgpt_close_chat') {
-              value=await queue.enqueue({...args,action:'close'});
+              const deviceId=selectDevice(args);
+              value=await queue.enqueue({...args,device_id:deviceId,action:'refresh_tools'});
+            } else if (name==='chatgpt_close_chat'||name==='chatgpt_read_reply') {
+              const deviceId=selectDevice(args);
+              value=await queue.enqueue({...args,device_id:deviceId,
+                action:name==='chatgpt_close_chat'?'close':'read'});
             } else if (name==='chatgpt_report') {
               value=await queue.modelReport(args);
               if(queue.status(args.job_id)?.book_task&&['done','failed','blocked'].includes(value.model_status))
                 bookPolledAt=0;
-            } else if (name==='chatgpt_read_reply') {
-              value=await queue.enqueue({...args,action:'read'});
             } else if (name==='chatgpt_coordination_set') {
               value=await queue.coordinationSet(args);
             } else if (name==='chatgpt_coordination_close') {
               value=await queue.coordinationClose(args.reason);
             } else if (name==='chatgpt_goal_set') {
-              value=await queue.goalSet(args);
+              const deviceId=selectDevice(args);
+              value=await queue.goalSet({...args,device_id:deviceId});
             } else if (name==='chatgpt_goal_status') {
               value=queue.goalStatus(args.goal_id);
             } else throw new Error('Unknown tool');
@@ -378,7 +410,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
       }
       if (url.pathname==='/device/poll' || url.pathname==='/device/report') {
         const deviceId = req.headers['x-launcher-device-id'];
-        if (typeof deviceId !== 'string' || !Object.hasOwn(devices,deviceId) || !equalSecrets(devices[deviceId],token(req))) {
+        if (typeof deviceId !== 'string' || !Object.hasOwn(devices,deviceId) || !equalSecrets(deviceToken(devices[deviceId]),token(req))) {
           return send(res,401,{error:'Unauthorized device'});
         }
         queue.observeDevice(deviceId,req.headers['x-launcher-revision']);
@@ -398,7 +430,8 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
           const data = await readJson(req,256*1024); // room for a reply of up to 20,000 characters
           if(data?.type==='heartbeat') {
             const status=await queue.observeHeartbeat(deviceId,data,req.headers['x-launcher-revision']);
-            return send(res,200,{ok:true,reported_revision:status.active_revision,commands_enabled:status.commands_enabled});
+            return send(res,200,{ok:true,reported_revision:status.active_revision,commands_enabled:status.commands_enabled,
+              device_name:status.name,book_slots:status.book_slots});
           }
           return send(res,200,{job:await queue.report(deviceId,data)});
         }
@@ -419,7 +452,8 @@ if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pat
   catch {throw new Error('LAUNCHER_DEVICES_JSON is not valid JSON');}
   const queueOptions=process.env.LAUNCHER_BOOK_CONCURRENCY===undefined?{}:{bookConcurrency:Number(process.env.LAUNCHER_BOOK_CONCURRENCY)};
   if(process.env.LAUNCHER_BOOK_WORK_HOURS!==undefined)queueOptions.bookWorkMs=Number(process.env.LAUNCHER_BOOK_WORK_HOURS)*60*60_000;
-  makeRelay({file:process.env.LAUNCHER_STATE_FILE || './var/queue.json',mcpToken:process.env.LAUNCHER_MCP_TOKEN,devices,queueOptions}).then(({server})=>{
+  makeRelay({file:process.env.LAUNCHER_STATE_FILE || './var/queue.json',mcpToken:process.env.LAUNCHER_MCP_TOKEN,
+    devices,queueOptions}).then(({server})=>{
     server.listen(port,host,()=>console.log(`ChatGPT launcher relay on ${host}:${port}`));
   }).catch(err=>{console.error(err.message);process.exitCode=1;});
 }

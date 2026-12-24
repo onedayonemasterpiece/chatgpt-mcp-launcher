@@ -287,7 +287,7 @@ try {
   Write-Host ('Chrome unpacked extension: '+$ext)
   Write-Host 'Chrome: chrome://extensions -> Developer mode -> Load unpacked (once) -> path above.'
   Write-Host 'The Chrome update button now triggers a silent WScript launcher. Chrome may ask permission to open the app.'
-  Write-Host 'Keep only one Launcher extension enabled (disable the old copy if installed elsewhere).'
+  Write-Host 'Load this same extension directory once in each Chrome profile that should use the Launcher; each profile keeps its own device ID and token.'
   Write-Host 'When Chrome reloads, active and installed revisions are reported to MCP.'
 } catch {
   $exception = $_.Exception
