@@ -22,26 +22,21 @@ async function fixture(t) {
   return {queue,file,advance(ms){now+=ms;},now:()=>now};
 }
 
-test('persistent goal prompt restores project memory first without foreign project defaults',async t=>{
+test('persistent goal prompt is contract-driven and contains no foreign project defaults',async t=>{
   const f=await fixture(t);
-  const goalRef='https://github.com/example/project/blob/work/HANDOFF.md';
+  const goalRef='https://github.com/example/project/blob/work/PROJECT_GOAL.md';
   const configured=await f.queue.goalSet({
-    goal_id:'rkb-comments',goal_ref:goalRef,interval_minutes:20,lanes:[{id:'comments'}]
+    goal_id:'independent-project-audit',goal_ref:goalRef,interval_minutes:45,lanes:[{id:'review'}]
   });
   const first=await f.queue.claim('desktop');
   assert.equal(first.id,configured.lanes[0].last_job_id);
   const prompt=first.own_text.split(' (Служебное:')[0];
 
-  const journal=prompt.indexOf('Worklog/журнал →');
-  const handoff=prompt.indexOf('Handoff/текущее общее состояние →');
-  const contract=prompt.indexOf('→ контракт цели →');
-  const evidence=prompt.indexOf('→ только связанные с ним evidence');
-  assert.ok(journal>=0,'the prompt starts by restoring the durable journal');
-  assert.ok(handoff>journal,'the Handoff follows the journal');
-  assert.ok(contract>handoff,'the goal contract follows project memory');
-  assert.ok(evidence>contract,'linked evidence follows the contract');
-  assert.ok(prompt.includes(goalRef));
-  assert.doesNotMatch(prompt,/Hippel|Гиппеля|progress\.yaml|saved parts|\bmain\b/i);
+  assert.ok(prompt.includes(goalRef),'the exact project contract is passed to the window');
+  assert.ok(prompt.includes('Рабочая дорожка: review'));
+  assert.match(prompt,/порядок чтения, правила памяти, границы и критерии, определённые контрактом именно этой цели/);
+  assert.match(prompt,/канонических источниках, определённых контрактом проекта/);
+  assert.doesNotMatch(prompt,/Hippel|Гиппеля|progress\.yaml|saved parts|Worklog\/журнал|Handoff\/текущее общее состояние|\bmain\b/i);
 });
 
 test('serial goal keeps launching on cadence, closes predecessors safely, and stops only on goal_done',async t=>{
