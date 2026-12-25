@@ -426,6 +426,10 @@ export class FileQueue {
         job.status='blocked';
         job.message='Not sent: the prompt is still in the composer. '+(job.message||'');
       }
+      // Older relays pinned pending RKB turns to the device selected at enqueue time.
+      // RKB book jobs are internal, so only their unclaimed turns can safely rejoin the shared queue.
+      for(const job of this.#state.jobs) if(job.status==='queued'&&job.book_task_id&&
+        ['start','continue'].includes(job.action)) job.shared_dispatch=true;
       for(const old of parsed.jobs) {
         const url=canonicalChatUrl(old.result_chat_url);
         if(url && !this.#state.chats.some(c=>c.device_id===old.device_id&&c.chat_url===url))
@@ -1715,10 +1719,13 @@ export class FileQueue {
       let changed=this.#advanceBookRest(now);
       if(this.#expire(now))changed=true;
       if(changed)await this.#save(); // rest and expiration are durable before delivery
+      // A Chrome profile is one serial browser executor, even if duplicate or restarted
+      // extension workers ask Relay for work at the same time.
+      if(this.#state.jobs.some(job=>job.device_id===deviceId&&job.status==='claimed'))return null;
       let job=null;
       for(const candidate of this.#state.jobs) {
         if(candidate.status!=='queued')continue;
-        const shared=candidate.shared_dispatch===true&&candidate.action==='start';
+        const shared=candidate.shared_dispatch===true&&(candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue');
         if(candidate.device_id!==deviceId&&!shared)continue;
         if(candidate.book_task_id&&['start','continue'].includes(candidate.action)&&
           this.#bookPaused(candidate.book_task_id,now))continue;

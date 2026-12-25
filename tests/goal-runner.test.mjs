@@ -96,10 +96,10 @@ test('multi-lane goal becomes done only after every lane reports completion',asy
     lanes:[{id:'translation'},{id:'review'}]});
   assert.equal(goal.lanes.length,2);
   const first=await f.queue.claim('desktop');
-  const second=await f.queue.claim('desktop');
   assert.equal(first.goal_lane_id,'translation');
-  assert.equal(second.goal_lane_id,'review');
   await f.queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+  const second=await f.queue.claim('desktop');
+  assert.equal(second.goal_lane_id,'review');
   await f.queue.report('desktop',{job_id:second.id,status:'sent',chat_url:CHAT_TWO});
   await f.queue.modelReport({job_id:first.id,status:'done',goal_done:true,summary:'Translation lane complete'});
   assert.equal(f.queue.goalStatus('parallel-example').state,'active');
@@ -165,7 +165,8 @@ test('goal_done cannot be reported by an ordinary job or by a non-done status',a
   const ordinary=await f.queue.enqueue({action:'start',prompt:'ordinary task',device_id:'desktop',request_id:'ordinary'});
   await assert.rejects(()=>f.queue.modelReport({job_id:ordinary.job_id,status:'done',goal_done:true}),
     /goal_done=true requires a done report for a goal window/);
-  await f.queue.claim('desktop'); // drain the ordinary job queued above
+  const ordinaryClaim=await f.queue.claim('desktop'); // drain the ordinary job queued above
+  await f.queue.report('desktop',{job_id:ordinaryClaim.id,status:'blocked',message:'Ordinary job settled without delivery'});
   const goal=await f.queue.goalSet({goal_id:'strict-signal',goal_prompt:GOAL_PROMPT,lanes:[{id:'main'}]});
   const job=await f.queue.claim('desktop');
   assert.equal(job.id,goal.lanes[0].last_job_id);
