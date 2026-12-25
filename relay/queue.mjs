@@ -22,6 +22,7 @@ const BOOK_SILENCE_MS = 8 * 60_000;
 const BOOK_SAFETY_RETRY_MS = 20 * 60_000;
 const BOOK_DISCOVERY_SILENCE_MS = 60 * 60_000;
 const BOOK_INTERNAL = Symbol('book relay tick'); // cannot be supplied over MCP JSON
+const SHARED_DISPATCH = Symbol('shared browser start'); // internal starts may be claimed by either verified poller
 const clientSafetyMarker=s=>typeof s==='string'&&
   /^failure_kind=client_safety_rejection\.\s+\S/.test(s);
 // Legacy/missing/corrupt counts are unknown; never infer a zero from old job history.
@@ -451,6 +452,30 @@ export class FileQueue {
     return promise;
   }
   async enqueue(args) { return this.#run(()=>this.#enqueue(args)); }
+  #chooseIndependentStartDevice() {
+    const candidates=Object.keys(this.devices).map(id=>({
+      id,
+      pending:this.#state.jobs.filter(job=>job.device_id===id&&['queued','claimed'].includes(job.status)).length,
+      status:this.deviceStatus(id),
+    })).filter(item=>item.status.online&&item.status.commands_enabled===true&&
+      item.status.heartbeat_current_session&&item.status.active_revision&&
+      item.status.installed_revision===item.status.active_revision&&item.status.runtime_integrity==='ok');
+    candidates.sort((a,b)=>a.pending-b.pending||
+      (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
+    return candidates[0]?.id||(Object.hasOwn(this.devices,'desktop')?'desktop':Object.keys(this.devices)[0]);
+  }
+  async enqueueAutoStart(args={}) {
+    return this.#run(()=>{
+      const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
+      // Preserve idempotency across automatic routing: a replay must return the
+      // original device's receipt rather than being sent to the other profile.
+      const existing=requestId&&(
+        this.#state.jobs.find(job=>job.request_id===requestId)||
+        this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
+      const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
+      return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
+    });
+  }
   async #enqueue(args) {
       const action=args.action;
       const internalBook=args[BOOK_INTERNAL]===true;
@@ -606,9 +631,11 @@ export class FileQueue {
           }
         }
       }
+      const sharedDispatch=args[SHARED_DISPATCH]===true||(internalBook&&action==='start');
       const now=new Date(this.now()).toISOString();
       const job={
         id:jobId,action,prompt,effort,device_id:deviceId,
+        ...(sharedDispatch?{shared_dispatch:true}:{}),
         chat_url:target,slack_thread_url:args.slack_thread_url||null,
         request_id:requestId||null,status:'queued',created_at:now,
         ...(args.goal_id&&args.goal_lane_id?{goal_id:args.goal_id,goal_lane_id:args.goal_lane_id}:{}),
@@ -660,6 +687,7 @@ export class FileQueue {
       throw Error('Retry requires the current book turn; follow the existing book task');
     const job=await this.#enqueue({action:original.action,prompt:original.prompt,effort:original.effort,
       device_id:original.device_id,slack_thread_url:original.slack_thread_url||undefined,
+      ...(original.shared_dispatch?{[SHARED_DISPATCH]:true}:{}),
       ...(original.chat_url?{chat_url:original.chat_url}:{}),
       ...(original.book_task_id?{book_task_id:original.book_task_id,book_index:original.book_index,
         book_accepted_pages_at_creation:original.book_accepted_pages_at_creation,
@@ -677,6 +705,21 @@ export class FileQueue {
     const jobs=this.#state.jobs.filter(j=>j.device_id===deviceId);
     const chats=this.#state.chats.filter(c=>c.device_id===deviceId);
     return referenceToUrl(reference,chats,jobs);
+  }
+  deviceForChat(reference) {
+    const history=[...this.#state.request_receipts.map(item=>item.job).filter(Boolean),...this.#state.jobs];
+    const source=history.find(job=>job.id===reference);
+    if(source&&Object.hasOwn(this.devices,source.device_id))return source.device_id;
+    const url=referenceToUrl(reference,this.#state.chats,history);
+    if(!url)return null;
+    const chatId=chatIdFromUrl(url);
+    const owners=new Set([
+      ...this.#state.chats.filter(chat=>chat.chat_url===url||chat.chat_id===chatId).map(chat=>chat.device_id),
+      ...history.filter(job=>[job.chat_url,job.result_chat_url,job.previous_chat_url].some(value=>canonicalChatUrl(value)===url))
+        .map(job=>job.device_id),
+    ].filter(deviceId=>Object.hasOwn(this.devices,deviceId)));
+    if(owners.size>1)throw Error('Conversation is registered to multiple Chrome profiles; specify launcher/device_id');
+    return owners.values().next().value||null;
   }
   jobContext(jobId) {
     const job=this.#state.jobs.find(item=>item.id===jobId)||
@@ -752,7 +795,7 @@ export class FileQueue {
   }
   #public(job) {
     if (!job) return null;
-    const {prompt,handoff_prefix,...publicJob} = job;
+    const {prompt,handoff_prefix,shared_dispatch,...publicJob} = job;
     const actual=job.result_chat_url||(job.delivery_action==='start'?null:job.chat_url);
     const chat=this.#state.chats.find(c=>c.chat_url===actual&&c.device_id===job.device_id);
     const book=this.#state.book_tasks.find(t=>t.id===job.book_task_id);
@@ -1674,9 +1717,18 @@ export class FileQueue {
       if(changed)await this.#save(); // rest and expiration are durable before delivery
       let job=null;
       for(const candidate of this.#state.jobs) {
-        if(candidate.device_id!==deviceId||candidate.status!=='queued')continue;
+        if(candidate.status!=='queued')continue;
+        const shared=candidate.shared_dispatch===true&&candidate.action==='start';
+        if(candidate.device_id!==deviceId&&!shared)continue;
         if(candidate.book_task_id&&['start','continue'].includes(candidate.action)&&
           this.#bookPaused(candidate.book_task_id,now))continue;
+        if(shared&&candidate.book_task_id) {
+          const slots=this.deviceSettings[deviceId]?.book_slots||0;
+          const assigned=this.#state.book_tasks.filter(task=>task.state==='active'&&
+            task.id!==candidate.book_task_id&&task.device_id===deviceId&&
+            !this.#bookYielded(task,now)&&!this.#bookResting(task.id,now)).length;
+          if(!slots||assigned>=slots)continue;
+        }
         if(candidate.action==='book_stop') {
           const task=this.#state.book_tasks.find(t=>t.id===candidate.book_task_id);
           const source=this.#state.jobs.find(j=>j.id===candidate.after_job_id);
@@ -1692,6 +1744,17 @@ export class FileQueue {
       }
       if(changed)await this.#save();
       if(!job)return null;
+      if(job.shared_dispatch) {
+        // The first ready poller to claim an independent start owns its new chat.
+        // Follow-ups remain pinned to this actual device after the claim.
+        job.device_id=deviceId;
+        delete job.shared_dispatch;
+        if(job.book_task_id) {
+          const task=this.#state.book_tasks.find(item=>item.id===job.book_task_id);
+          if(task&&task.state==='active'&&task.job_id===job.id&&task.index===job.book_index)
+            task.device_id=deviceId;
+        }
+      }
       // Old persisted book continuations must not reopen an exhausted conversation.
       // Promote only an as-yet-unclaimed queue entry; ordinary chat continues are untouched.
       if(job.book_task_id&&job.action==='continue'&&!job.delivery_action) {
