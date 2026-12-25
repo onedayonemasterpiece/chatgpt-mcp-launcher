@@ -48,14 +48,14 @@ Keep the existing `LAUNCHER_MCP_TOKEN` unchanged for the primary account. `LAUNC
   "fregat": {
     "token": "<new-fregat-device-token>",
     "name": "Фрегат",
-    "book_slots": 3
+    "book_slots": 11
   }
 }
 ```
 
-Both ChatGPT accounts use the same existing `LAUNCHER_MCP_TOKEN`; do not add a per-account `LAUNCHER_MCP_CLIENTS_JSON` entry. The existing MCP token can address both devices. The only separate credentials are the per-device tokens in `LAUNCHER_DEVICES_JSON`, so each Chrome profile authenticates only as its own device. For the existing first installation, the legacy string entry `"desktop": "<existing-token>"` remains valid: the Relay preserves that token and automatically displays the device as **Маяк**. You do not need to rotate the current device token or reconfigure the first Chrome profile. Book imports discovered automatically are assigned in proportion to each device's configured `book_slots`; an existing import stays pinned to its original device for all continuations and recovery.
+Both ChatGPT accounts use the same existing `LAUNCHER_MCP_TOKEN`; do not add a per-account `LAUNCHER_MCP_CLIENTS_JSON` entry. The existing MCP token can address both devices. The only separate credentials are the per-device tokens in `LAUNCHER_DEVICES_JSON`, so each Chrome profile authenticates only as its own device. For the existing first installation, the legacy string entry `"desktop": "<existing-token>"` remains valid: the Relay preserves that token and automatically displays the device as **Маяк**. You do not need to rotate the current device token or reconfigure the first Chrome profile. Book imports discovered automatically enter one common pool and are assigned to whichever device has a free slot and the lower normalized load. A task is not permanently pinned to a profile: after each completed ChatGPT turn, its next turn may be created in the other profile. An individual conversation remains associated with the profile that created it; recovered or yielded RKB checkpoints are polled independently and do not consume a reader slot while unavailable.
 
-Use `chatgpt_list_devices` to inspect both names, online state, active/installed revisions and slot counts. Omit `launcher` to use the primary profile **Маяк**; pass `launcher: "Фрегат"` to send to the second Chrome profile. Both ChatGPT accounts may target either profile using the same MCP connection. The initial automatic RKB capacity is 11 + 3 book slots; raising Фрегат to 11 later requires only changing `book_slots` to 11 and restarting the existing Relay, not adding another updater or queue.
+Use `chatgpt_list_devices` to inspect both names, online state, active/installed revisions and slot counts. Omit `launcher` to use the primary profile **Маяк**; pass `launcher: "Фрегат"` to send to the second Chrome profile. Both ChatGPT accounts may target either profile using the same MCP connection. The automatic RKB capacity is 11 + 11 = 22 independent reader slots. Both accounts draw from the same RKB inventory and durable queue; there is no separate per-account book backlog or permanent book-to-profile allocation.
 
 ## Low-impact automatic updates
 
@@ -153,12 +153,14 @@ chat receipt остаётся в durable task. Подтверждённое `fin
 Явно переданный массив `book.books[]` остаётся последовательным: следующая
 книга в этом списке начинается только после RKB `finalized/done` предыдущей.
 Это не параллельный режим. Автоматический RKB discovery создаёт отдельную
-durable `book_task` на каждый новый `ingestion_id`; общий лимит по умолчанию —
-**11 независимых книжных слотов**. Защищённая настройка
-`LAUNCHER_BOOK_CONCURRENCY` может задать значение от 0 до 11. У каждой книги
-свои job/chat receipts и свой RKB checkpoint. Ожидающие задачи сохраняются
-в той же durable очереди; после освобождения слота его получает следующая книга.
-Нового планировщика или отдельной очереди нет.
+durable `book_task` на каждый новый `ingestion_id`. `book_slots` — ёмкость
+каждого Chrome-профиля отдельно (0–11), а не общий лимит пула. При текущих
+`desktop/Маяк=11` и `fregat/Фрегат=11` общая ёмкость — **22 независимые книги**.
+`LAUNCHER_BOOK_CONCURRENCY` задаёт fallback для основного или единственного
+профиля и не обрезает сумму слотов двух профилей. У каждой книги свои job/chat
+receipts и свой RKB checkpoint. Ожидающие задачи сохраняются в той же durable
+очереди; после освобождения слота его получает следующая книга. Нового
+планировщика или отдельной очереди нет.
 
 **Отдых только книжных импортов (решение владельца о нагрузке, не лимит провайдера).**
 Рабочий период каждого книжного окна начинается после первой подтверждённой

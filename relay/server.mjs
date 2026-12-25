@@ -275,7 +275,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
           // Discovery failure must not stop known book tasks from progressing.
           console.error('RKB book discovery',err?.message);
         }
-        for(const book of queue.activeBooks()) {
+        for(const book of queue.activityBooks()) {
           try {
             const result=await bookActivityReader(book.ingestion_id);
             await queue.bookActivity({book_task_id:book.book_task_id,...result});
