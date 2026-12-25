@@ -783,6 +783,8 @@ test('a shared RKB start can be claimed by the other ready profile without excee
   const fregatClaim=await q.claim('fregat');
   assert.equal(fregatClaim.id,preferredMayak.job_id);
   assert.equal(q.status(preferredMayak.job_id).device_id,'fregat');
+  assert.equal(await q.claim('fregat'),null,
+    'Fregat cannot claim a second browser action while its first remains in flight');
   assert.ok(q.activeBooks().some(book=>book.book_task_id===preferredMayak.job_id&&book.device_id==='fregat'));
 
   // Mayak then takes Fregat's remaining start; each profile still owns only one slot.
@@ -793,6 +795,72 @@ test('a shared RKB start can be claimed by the other ready profile without excee
   assert.equal(q.activeBooks().filter(book=>book.device_id==='desktop').length,1);
   assert.equal(q.activeBooks().filter(book=>book.device_id==='fregat').length,1);
   assert.equal(q.bookPower().active_books,2);
+});
+
+test('restart migrates only queued legacy RKB turns into the shared claim pool',async t=>{
+  let time=Date.parse('2026-10-30T06:00:00Z');
+  const devices={
+    desktop:{token:DEVICE,name:'Маяк',book_slots:11},
+    fregat:{token:DEVICE,name:'Фрегат',book_slots:11}
+  };
+  const dir=await mkdtemp(join(tmpdir(),'launcher-legacy-shared-books-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'queue.json');
+  const first=new FileQueue(file,devices,{now:()=>time});
+  await first.initialize();
+  for(const [deviceId,revision] of [['desktop','a'.repeat(40)],['fregat','b'.repeat(40)]]) {
+    await first.observeHeartbeat(deviceId,{
+      type:'heartbeat',schema_version:1,commands_enabled:true,
+      active_revision:revision,installed_revision:revision,
+      manifest_version:'0.4.0',runtime_integrity:'ok',
+      runtime_loaded_at:new Date(time).toISOString(),updater:{state:'current'}
+    },revision);
+  }
+  const discovered=await first.discoverBooks({books:Array.from({length:2},(_,index)=>({
+    ingestion_id:'eeeeeeee-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
+    title:'Legacy queue book '+(index+1),state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time-2*60*60_000).toISOString()
+  }))});
+  const [preferredMayak,preferredFregat]=discovered.job_ids.map(id=>first.status(id));
+  assert.equal(preferredMayak.device_id,'desktop');
+  assert.equal(preferredFregat.device_id,'fregat');
+  const alreadyClaimed=await first.claim('fregat');
+  assert.equal(alreadyClaimed.id,preferredMayak.job_id);
+  assert.equal(first.status(preferredMayak.job_id).device_id,'fregat',
+    'the first book is already owned by the profile that actually claimed it');
+
+  // Simulate the durable queue written by the previous Relay, which had no
+  // shared_dispatch marker on its still-queued, device-pinned RKB start.
+  const legacy=JSON.parse(await readFile(file,'utf8'));
+  delete legacy.jobs.find(job=>job.id===preferredFregat.job_id).shared_dispatch;
+  await writeFile(file,JSON.stringify(legacy));
+
+  const recovered=new FileQueue(file,devices,{now:()=>time});
+  await recovered.initialize();
+  assert.equal(recovered.status(preferredMayak.job_id).status,'claimed',
+    'startup migration never moves an action that a poller already claimed');
+  assert.equal(recovered.status(preferredMayak.job_id).device_id,'fregat');
+  assert.equal(recovered.status(preferredFregat.job_id).status,'queued',
+    'startup migration leaves the legacy RKB turn queued until a poller claims it');
+
+  for(const [deviceId,revision] of [['desktop','a'.repeat(40)],['fregat','b'.repeat(40)]]) {
+    await recovered.observeHeartbeat(deviceId,{
+      type:'heartbeat',schema_version:1,commands_enabled:true,
+      active_revision:revision,installed_revision:revision,
+      manifest_version:'0.4.0',runtime_integrity:'ok',
+      runtime_loaded_at:new Date(time).toISOString(),updater:{state:'current'}
+    },revision);
+  }
+  assert.equal(await recovered.claim('fregat'),null,
+    'the previous Fregat claim still occupies its single browser executor');
+  const peerClaim=await recovered.claim('desktop');
+  assert.equal(peerClaim.id,preferredFregat.job_id,
+    'Mayak can claim the legacy start previously pinned to busy Fregat');
+  assert.equal(recovered.status(preferredFregat.job_id).device_id,'desktop');
+  const taskId=recovered.status(preferredFregat.job_id).book_task.book_task_id;
+  assert.ok(recovered.activeBooks().some(book=>book.book_task_id===taskId&&book.device_id==='desktop'));
+  assert.equal(recovered.activeBooks().filter(book=>book.device_id==='desktop').length,1);
+  assert.equal(recovered.activeBooks().filter(book=>book.device_id==='fregat').length,1);
 });
 
 test('an unavailable failed reader releases its profile to the next book in the common pool',async t=>{
@@ -853,7 +921,10 @@ test('a book moves to the less-loaded profile at its next turn',async t=>{
   const first=statuses.find(job=>job.device_id==='fregat');
   const mayak=statuses.find(job=>job.device_id==='desktop');
   assert.ok(first&&mayak);
-  assert.equal((await q.claim('desktop')).id,mayak.id,'claim the older Mayak-preferred book before the Fregat book');
+  const mayakClaim=await q.claim('desktop');
+  assert.equal(mayakClaim.id,mayak.id,'claim the older Mayak-preferred book before the Fregat book');
+  await q.report('desktop',{job_id:mayakClaim.id,status:'sent',chat_url:CHAT});
+  await q.modelReport({job_id:mayakClaim.id,status:'done'});
   const claimed=await q.claim('fregat');
   assert.equal(claimed.id,first.id);
   await q.report('fregat',{job_id:claimed.id,status:'sent',chat_url:THIRD});

@@ -316,7 +316,8 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       if (url.pathname === '/health' && req.method === 'GET') {
-        return send(res,200,{ok:true,queued:queue.counts().queued || 0,book_power:queue.bookPower()});
+        const counts=queue.counts();
+        return send(res,200,{ok:true,queued:counts.queued||0,claimed:counts.claimed||0,book_power:queue.bookPower()});
       }
       if (url.pathname === '/mcp') {
         if (!targetOrigin(req)) return send(res,403,{error:'Browser Origin denied on MCP endpoint'});

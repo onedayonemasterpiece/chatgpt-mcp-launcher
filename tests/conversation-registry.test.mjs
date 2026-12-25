@@ -244,6 +244,7 @@ test('retry re-sends the exact prompt only when nothing was sent, once',async t=
   assert.equal((await q.retry(a.id)).id,r.id,'a repeated retry call does not create a second job');
   const claimed=await q.claim('desktop');
   assert.equal(claimed.own_text,'Exact long task text','the same text lets Chrome replace its own draft');
+  await q.report('desktop',{job_id:r.id,status:'blocked',message:'The retry attempt is now settled'});
   const b=await q.enqueue({action:'start',prompt:'maybe sent'});
   await q.claim('desktop');
   await q.report('desktop',{job_id:b.id,status:'needs_review'});

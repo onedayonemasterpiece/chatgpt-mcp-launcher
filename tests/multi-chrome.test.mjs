@@ -119,11 +119,19 @@ test('two Chrome profiles are online and each claims only its own MCP job',async
   assert.equal(autoMayakReplay.job_id,autoMayak.job_id);
   assert.equal(autoMayakReplay.device_id,'desktop','a replay before claim preserves the queued preference');
 
-  // Fregat polls first and steals Mayak's waiting start. Mayak then claims
-  // Fregat's queued start; no per-profile backlog can strand either command.
+  // Fregat polls first and steals Mayak's waiting start. Its next poll must
+  // not claim a second action while the first is still executing; Mayak can
+  // independently claim the remaining shared start.
   const autoMayakClaim=await claim(fregatHeaders);
-  const autoFregatClaim=await claim(mayakHeaders);
   assert.equal(autoMayakClaim.id,autoMayak.job_id);
+  assert.equal(await claim(fregatHeaders),null,'one in-flight browser action per profile');
+  const autoFregatClaim=await claim(mayakHeaders);
+  assert.equal(autoFregatClaim.id,autoFregat.job_id);
+  const healthResponse=await fetch(base+'/health');
+  assert.equal(healthResponse.status,200);
+  const health=await healthResponse.json();
+  assert.equal(health.claimed,2,'two independent profiles may execute concurrently');
+  assert.equal(health.queued,0);
   assert.equal(autoFregatClaim.id,autoFregat.job_id);
   assert.equal(autoMayakClaim.device_id,'fregat');
   assert.equal(autoFregatClaim.device_id,'desktop');
