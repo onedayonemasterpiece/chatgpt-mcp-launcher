@@ -1143,8 +1143,11 @@ export class FileQueue {
         const ingestionId=currentBook?.ingestion_id;
         if(!ingestionId)continue;
         const taskJobs=history.filter(job=>job.book_task_id===task.id&&job.book_index===task.index);
-        const explicitFailure=taskJobs.some(job=>job.book_failure_reason==='client_safety_rejection'||
-          job.model_status==='blocked'&&clientSafetyMarker(job.model_summary));
+        const explicitFailure=task.terminal_reason==='client_safety_rejection'||
+          clientSafetyMarker(task.terminal_summary)||
+          String(task.terminal_summary||'').includes('failure_kind=client_safety_rejection')||
+          taskJobs.some(job=>job.book_failure_reason==='client_safety_rejection'||
+            job.model_status==='blocked'&&clientSafetyMarker(job.model_summary));
         if(explicitFailure) {
           blockedRecovery.add(ingestionId);
           retryable.delete(ingestionId);
