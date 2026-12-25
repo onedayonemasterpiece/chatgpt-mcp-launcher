@@ -748,6 +748,53 @@ test('two Chrome devices split one common RKB pool across 11+11 slots',async t=>
   assert.equal(q.deviceStatus('fregat').name,'Фрегат');
 });
 
+test('a shared RKB start can be claimed by the other ready profile without exceeding 11 slots',async t=>{
+  let time=Date.parse('2026-10-30T06:00:00Z');
+  const devices={
+    desktop:{token:DEVICE,name:'Маяк',book_slots:11},
+    fregat:{token:DEVICE,name:'Фрегат',book_slots:11}
+  };
+  const dir=await mkdtemp(join(tmpdir(),'launcher-shared-book-queue-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
+  await q.initialize();
+  for(const [deviceId,revision] of [['desktop','a'.repeat(40)],['fregat','b'.repeat(40)]]) {
+    const status=await q.observeHeartbeat(deviceId,{
+      type:'heartbeat',schema_version:1,commands_enabled:true,
+      active_revision:revision,installed_revision:revision,
+      manifest_version:'0.4.0',runtime_integrity:'ok',
+      runtime_loaded_at:new Date(time).toISOString(),updater:{state:'current'}
+    },revision);
+    assert.equal(status.online,true);
+    assert.equal(status.commands_enabled,true);
+  }
+  const books=Array.from({length:2},(_,index)=>({
+    ingestion_id:'dddddddd-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
+    title:'Shared queue book '+(index+1),state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time-2*60*60_000).toISOString()
+  }));
+  const discovered=await q.discoverBooks({books});
+  assert.equal(discovered.queued,2);
+  const [preferredMayak,preferredFregat]=discovered.job_ids.map(id=>q.status(id));
+  assert.equal(preferredMayak.device_id,'desktop','the first equally loaded task prefers Mayak');
+  assert.equal(preferredFregat.device_id,'fregat','the next task is balanced to Fregat');
+
+  // Fregat takes the older Mayak-preferred start; the task follows the actual claimant.
+  const fregatClaim=await q.claim('fregat');
+  assert.equal(fregatClaim.id,preferredMayak.job_id);
+  assert.equal(q.status(preferredMayak.job_id).device_id,'fregat');
+  assert.ok(q.activeBooks().some(book=>book.book_task_id===preferredMayak.job_id&&book.device_id==='fregat'));
+
+  // Mayak then takes Fregat's remaining start; each profile still owns only one slot.
+  const mayakClaim=await q.claim('desktop');
+  assert.equal(mayakClaim.id,preferredFregat.job_id);
+  assert.equal(q.status(preferredFregat.job_id).device_id,'desktop');
+  assert.ok(q.activeBooks().some(book=>book.book_task_id===preferredFregat.job_id&&book.device_id==='desktop'));
+  assert.equal(q.activeBooks().filter(book=>book.device_id==='desktop').length,1);
+  assert.equal(q.activeBooks().filter(book=>book.device_id==='fregat').length,1);
+  assert.equal(q.bookPower().active_books,2);
+});
+
 test('an unavailable failed reader releases its profile to the next book in the common pool',async t=>{
   let time=Date.parse('2026-10-30T06:00:00Z');
   const devices={
@@ -765,8 +812,10 @@ test('an unavailable failed reader releases its profile to the next book in the 
   }));
   const first=await q.discoverBooks({books:books.slice(0,2)});
   const statuses=first.job_ids.map(id=>q.status(id));
+  const mayak=statuses.find(job=>job.device_id==='desktop');
   const fregat=statuses.find(job=>job.device_id==='fregat');
-  assert.ok(fregat,'least-loaded free slot is selected automatically');
+  assert.ok(mayak&&fregat,'the two oldest books are initially balanced across both profiles');
+  assert.equal((await q.claim('desktop')).id,mayak.id,'Mayak takes its oldest preferred job first');
   const claimed=await q.claim('fregat');
   assert.equal(claimed.id,fregat.id);
   await q.report('fregat',{job_id:claimed.id,status:'sent',chat_url:NEXT});
@@ -794,14 +843,17 @@ test('a book moves to the less-loaded profile at its next turn',async t=>{
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
   await q.initialize();
-  const books=Array.from({length:4},(_,index)=>({
+  const books=Array.from({length:2},(_,index)=>({
     ingestion_id:'cccccccc-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
     title:'Handoff book '+(index+1),state:'staged',next_action:'continue_pages',
     last_operation_at:new Date(time-2*60*60_000).toISOString()
   }));
   const discovered=await q.discoverBooks({books});
-  const first=discovered.job_ids.map(id=>q.status(id)).find(job=>job.device_id==='fregat');
-  assert.ok(first);
+  const statuses=discovered.job_ids.map(id=>q.status(id));
+  const first=statuses.find(job=>job.device_id==='fregat');
+  const mayak=statuses.find(job=>job.device_id==='desktop');
+  assert.ok(first&&mayak);
+  assert.equal((await q.claim('desktop')).id,mayak.id,'claim the older Mayak-preferred book before the Fregat book');
   const claimed=await q.claim('fregat');
   assert.equal(claimed.id,first.id);
   await q.report('fregat',{job_id:claimed.id,status:'sent',chat_url:THIRD});
@@ -818,8 +870,12 @@ test('a book moves to the less-loaded profile at its next turn',async t=>{
   assert.notEqual(task.current_job_id,first.id,'the completed turn receives its next page turn');
   const next=q.status(task.current_job_id);
   assert.equal(next.device_id,'desktop',
-    'the next turn is started in the less-loaded profile, not pinned to Fregat');
+    'the shared dispatcher initially prefers the less-loaded Mayak profile');
   assert.equal(next.status,'queued');
+  const claimedNext=await q.claim('desktop');
+  assert.equal(claimedNext.id,next.job_id);
+  assert.equal(q.status(next.job_id).device_id,'desktop',
+    'the next turn is bound to the profile that actually claims it');
 });
 
 test('RKB failed/blocker completes a one-book list with error; processing/wait never means stale',async t=>{

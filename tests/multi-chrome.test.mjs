@@ -108,8 +108,59 @@ test('two Chrome profiles are online and each claims only its own MCP job',async
 
   assert.equal((await call('chatgpt_task_status',{job_id:mayakJob.job_id})).status,'sent');
   assert.equal((await call('chatgpt_task_status',{job_id:fregatJob.job_id})).status,'sent');
-  assert.equal((await call('chatgpt_list_chats',{launcher:'Маяк'})).total,1);
-  assert.equal((await call('chatgpt_list_chats',{launcher:'Фрегат'})).total,1);
+
+  // Both independent starts enter one shared queue. A profile that becomes
+  // ready first may claim a start initially balanced toward the other profile.
+  const autoMayak=await call('chatgpt_start',{prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'});
+  const autoFregat=await call('chatgpt_start',{prompt:'Automatically routed start two',request_id:'two-chrome-auto-2'});
+  const autoMayakReplay=await call('chatgpt_start',{prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'});
+  assert.equal(autoMayak.device_id,'desktop','an idle tie deterministically prefers Mayak');
+  assert.equal(autoFregat.device_id,'fregat','the next start prefers the other idle profile');
+  assert.equal(autoMayakReplay.job_id,autoMayak.job_id);
+  assert.equal(autoMayakReplay.device_id,'desktop','a replay before claim preserves the queued preference');
+
+  // Fregat polls first and steals Mayak's waiting start. Mayak then claims
+  // Fregat's queued start; no per-profile backlog can strand either command.
+  const autoMayakClaim=await claim(fregatHeaders);
+  const autoFregatClaim=await claim(mayakHeaders);
+  assert.equal(autoMayakClaim.id,autoMayak.job_id);
+  assert.equal(autoFregatClaim.id,autoFregat.job_id);
+  assert.equal(autoMayakClaim.device_id,'fregat');
+  assert.equal(autoFregatClaim.device_id,'desktop');
+  const autoMayakAfterClaim=await call('chatgpt_start',{
+    prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'
+  });
+  assert.equal(autoMayakAfterClaim.job_id,autoMayak.job_id);
+  assert.equal(autoMayakAfterClaim.device_id,'fregat','idempotent replay follows the profile that actually claimed the start');
+  await sent(fregatHeaders,autoMayakClaim,'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+  await sent(mayakHeaders,autoFregatClaim,'https://chatgpt.com/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+
+  const autoMayakStatus=await call('chatgpt_task_status',{job_id:autoMayak.job_id});
+  const autoFregatStatus=await call('chatgpt_task_status',{job_id:autoFregat.job_id});
+  assert.equal(autoMayakStatus.status,'sent');
+  assert.equal(autoMayakStatus.device_id,'fregat');
+  assert.equal(autoFregatStatus.status,'sent');
+  assert.equal(autoFregatStatus.device_id,'desktop');
+  await queue.modelReport({job_id:autoFregat.job_id,status:'done'});
+
+  // Later operations resolve the actual claimant's chat owner. A mismatch
+  // cannot move the conversation back to the profile originally preferred.
+  const mayakContinue=await call('chatgpt_continue',{
+    chat_ref:autoFregatStatus.chat_id,prompt:'Continue the Mayak conversation',request_id:'two-chrome-mayak-continue'
+  });
+  assert.equal(mayakContinue.device_id,'desktop');
+  const wrongProfile=await call('chatgpt_continue',{
+    chat_ref:autoFregatStatus.chat_id,prompt:'Wrong profile must be rejected',launcher:'Фрегат',
+    request_id:'two-chrome-wrong-owner'
+  });
+  assert.match(wrongProfile.error,/Conversation belongs to Chrome profile desktop/);
+  const mayakContinueClaim=await claim(mayakHeaders);
+  assert.equal(mayakContinueClaim.id,mayakContinue.job_id);
+  await sent(mayakHeaders,mayakContinueClaim,'https://chatgpt.com/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  assert.equal((await call('chatgpt_task_status',{job_id:mayakContinue.job_id})).status,'sent');
+
+  assert.equal((await call('chatgpt_list_chats',{launcher:'Маяк'})).total,2);
+  assert.equal((await call('chatgpt_list_chats',{launcher:'Фрегат'})).total,2);
   assert.equal(queue.deviceStatus('desktop').online,true);
   assert.equal(queue.deviceStatus('fregat').online,true);
 });
