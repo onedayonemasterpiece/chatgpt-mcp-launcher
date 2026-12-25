@@ -716,33 +716,110 @@ test('the owner queue accepts up to eleven independent book slots and rejects a 
   assert.equal(f.q.bookPower().target_books,11);
 });
 
-test('two Chrome devices split automatic RKB discovery by their configured 11+3 slots',async t=>{
+test('two Chrome devices split one common RKB pool across 11+11 slots',async t=>{
   let time=Date.parse('2026-10-30T06:00:00Z');
   const devices={
     desktop:{token:'d'.repeat(32),name:'Маяк',book_slots:11},
-    fregat:{token:'f'.repeat(32),name:'Фрегат',allowed_workloads:['rkb_book_import'],book_slots:3}
+    fregat:{token:'f'.repeat(32),name:'Фрегат',allowed_workloads:['rkb_book_import'],book_slots:11}
   };
   const dir=await mkdtemp(join(tmpdir(),'launcher-multi-device-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
   await q.initialize();
   assert.equal(q.deviceStatus('desktop').book_slots,11);
-  assert.equal(q.deviceStatus('fregat').book_slots,3);
-  const books=Array.from({length:14},(_,index)=>({
+  assert.equal(q.deviceStatus('fregat').book_slots,11);
+  const books=Array.from({length:23},(_,index)=>({
     ingestion_id:'aaaaaaaa-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
     title:'Book '+(index+1),state:'staged',next_action:'continue_pages',
     last_operation_at:new Date(time-2*60*60_000).toISOString()
   }));
   const discovered=await q.discoverBooks({books});
-  assert.equal(discovered.queued,14);
+  assert.equal(discovered.queued,22);
   const assigned=discovered.job_ids.map(id=>q.status(id));
   assert.equal(assigned.filter(job=>job.device_id==='desktop').length,11);
-  assert.equal(assigned.filter(job=>job.device_id==='fregat').length,3);
-  assert.equal(q.bookPower().target_books,14);
+  assert.equal(assigned.filter(job=>job.device_id==='fregat').length,11);
+  assert.equal(q.bookPower().target_books,22);
   assert.equal(q.activeBooks().filter(item=>item.device_id==='desktop').length,11);
-  assert.equal(q.activeBooks().filter(item=>item.device_id==='fregat').length,3);
+  assert.equal(q.activeBooks().filter(item=>item.device_id==='fregat').length,11);
+  const saved=JSON.parse(await readFile(q.file,'utf8'));
+  assert.equal(saved.book_tasks.length,22,'the 23rd source remains in the RKB inventory rather than being over-assigned');
+  assert.equal(saved.book_tasks.some(task=>task.books[0].ingestion_id===books[22].ingestion_id),false);
   assert.equal(q.deviceStatus('desktop').name,'Маяк');
   assert.equal(q.deviceStatus('fregat').name,'Фрегат');
+});
+
+test('an unavailable failed reader releases its profile to the next book in the common pool',async t=>{
+  let time=Date.parse('2026-10-30T06:00:00Z');
+  const devices={
+    desktop:{token:DEVICE,name:'Маяк',book_slots:11},
+    fregat:{token:'test-fregat-token-00000000000000000000',name:'Фрегат',book_slots:11}
+  };
+  const dir=await mkdtemp(join(tmpdir(),'launcher-common-pool-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
+  await q.initialize();
+  const books=Array.from({length:3},(_,index)=>({
+    ingestion_id:'bbbbbbbb-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
+    title:'Pool book '+(index+1),state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time-2*60*60_000).toISOString()
+  }));
+  const first=await q.discoverBooks({books:books.slice(0,2)});
+  const statuses=first.job_ids.map(id=>q.status(id));
+  const fregat=statuses.find(job=>job.device_id==='fregat');
+  assert.ok(fregat,'least-loaded free slot is selected automatically');
+  const claimed=await q.claim('fregat');
+  assert.equal(claimed.id,fregat.id);
+  await q.report('fregat',{job_id:claimed.id,status:'sent',chat_url:NEXT});
+  await q.modelReport({job_id:claimed.id,status:'failed',summary:'RKB original page unavailable'});
+  await q.bookActivity({book_task_id:claimed.book_task_id,state:'unavailable'});
+  assert.equal(q.activeBooks().some(book=>book.book_task_id===claimed.book_task_id),false,
+    'an unavailable final reader no longer reserves a ChatGPT slot');
+  assert.equal(q.activityBooks().some(book=>book.book_task_id===claimed.book_task_id),true,
+    'the same checkpoint is still polled for recovery');
+  const next=await q.discoverBooks({books});
+  assert.equal(next.queued,1);
+  assert.equal(q.status(next.job_ids[0]).device_id,'fregat',
+    'the free Fregat slot takes the next book without a manual assignment');
+  assert.equal(q.status(claimed.book_task_id).book_task.state,'active',
+    'the failed ingestion remains resumable and is not discarded');
+});
+
+test('a book moves to the less-loaded profile at its next turn',async t=>{
+  let time=Date.parse('2026-10-30T06:00:00Z');
+  const devices={
+    desktop:{token:DEVICE,name:'Маяк',book_slots:11},
+    fregat:{token:'test-fregat-token-00000000000000000000',name:'Фрегат',book_slots:11}
+  };
+  const dir=await mkdtemp(join(tmpdir(),'launcher-pool-handoff-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const q=new FileQueue(join(dir,'queue.json'),devices,{now:()=>time});
+  await q.initialize();
+  const books=Array.from({length:4},(_,index)=>({
+    ingestion_id:'cccccccc-bbbb-4ccc-8ddd-'+String(index+1).padStart(12,'0'),
+    title:'Handoff book '+(index+1),state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time-2*60*60_000).toISOString()
+  }));
+  const discovered=await q.discoverBooks({books});
+  const first=discovered.job_ids.map(id=>q.status(id)).find(job=>job.device_id==='fregat');
+  assert.ok(first);
+  const claimed=await q.claim('fregat');
+  assert.equal(claimed.id,first.id);
+  await q.report('fregat',{job_id:claimed.id,status:'sent',chat_url:THIRD});
+  await q.bookActivity({book_task_id:claimed.book_task_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time).toISOString(),accepted_pages:5,completed_pages:5,
+    semantic_pending_pages:0,next_cursor:'6'});
+  await q.modelReport({job_id:claimed.id,status:'done'});
+  time+=60_000;
+  await q.bookActivity({book_task_id:claimed.book_task_id,state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(time).toISOString(),accepted_pages:6,completed_pages:6,
+    semantic_pending_pages:0,next_cursor:'7'});
+  await q.tick();
+  const task=q.status(first.id).book_task;
+  assert.notEqual(task.current_job_id,first.id,'the completed turn receives its next page turn');
+  const next=q.status(task.current_job_id);
+  assert.equal(next.device_id,'desktop',
+    'the next turn is started in the less-loaded profile, not pinned to Fregat');
+  assert.equal(next.status,'queued');
 });
 
 test('RKB failed/blocker completes a one-book list with error; processing/wait never means stale',async t=>{
@@ -1573,6 +1650,7 @@ test('a legacy no-progress failed task is reactivated in place after one discove
   savedTask.no_progress_new_chats=2;
   savedTask.activity=null;
   savedTask.last_replacement_at=new Date(f.now()-61*60_000).toISOString();
+  state.jobs.find(job=>job.id===first.job_id).book_failure_reason='rkb_failed';
   await writeFile(f.file,JSON.stringify(state));
   const resumed=new FileQueue(f.file,{desktop:DEVICE},{now:f.now,bookConcurrency:1});
   await resumed.initialize();
@@ -1592,6 +1670,33 @@ test('a legacy no-progress failed task is reactivated in place after one discove
     last_operation_at:new Date(f.now()-61*60_000).toISOString()}]})).queued,0);
 });
 
+
+test('an explicit client safety rejection is never revived by a later staged RKB snapshot',async t=>{
+  const f=await fixture(t);const first=await f.start();await f.deliver(first);
+  const state=JSON.parse(await readFile(f.file,'utf8'));
+  const task=state.book_tasks.find(item=>item.id===first.job_id);
+  const job=state.jobs.find(item=>item.id===first.job_id);
+  task.state='failed';
+  task.terminal_reason='client_safety_rejection';
+  task.terminal_summary='Explicit client safety refusal';
+  task.activity=null;
+  task.last_replacement_at=new Date(f.now()-61*60_000).toISOString();
+  job.model_status='blocked';
+  job.model_finished_at=new Date(f.now()-61*60_000).toISOString();
+  job.model_summary='failure_kind=client_safety_rejection. Explicit refusal';
+  job.book_failure_reason='client_safety_rejection';
+  await writeFile(f.file,JSON.stringify(state));
+  const resumed=new FileQueue(f.file,{desktop:DEVICE},{now:f.now,bookConcurrency:1});
+  await resumed.initialize();
+  const result=await resumed.discoverBooks({books:[{ingestion_id:ING1,title:'Safety-refused book',
+    state:'staged',next_action:'continue_pages',
+    last_operation_at:new Date(f.now()-61*60_000).toISOString()}]});
+  assert.equal(result.queued,0);
+  assert.deepEqual(result.job_ids,[]);
+  assert.equal(resumed.status(first.job_id).book_task.state,'failed');
+  assert.equal(JSON.parse(await readFile(f.file,'utf8')).book_tasks.length,1,
+    'safety refusal does not create another durable task for the same ingestion');
+});
 test('the default queue keeps eleven distinct ingestion IDs in eleven independent slots',async t=>{
   const f=await fixture(t);
   const ids=Array.from({length:11},(_,index)=>

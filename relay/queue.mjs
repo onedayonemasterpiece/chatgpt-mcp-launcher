@@ -232,12 +232,15 @@ export class FileQueue {
     const until=this.#state.book_cycles[taskId]?.resume_at;
     return until>now?new Date(until).toISOString():null;
   }
-  #bookPaused(taskId,now=this.now()) {
-    if(this.#state.book_tasks.some(t=>t.id===taskId)&&
-      !this.activeBooks().some(t=>t.book_task_id===taskId))return true;
+  #bookResting(taskId,now=this.now()) {
     const cycle=this.#state.book_cycles[taskId];
     return !!cycle && (cycle.resume_at>now ||
       (!cycle.resume_at && now-cycle.started_at>=this.bookWorkMs));
+  }
+  #bookPaused(taskId,now=this.now()) {
+    if(this.#state.book_tasks.some(t=>t.id===taskId)&&
+      !this.activeBooks().some(t=>t.book_task_id===taskId))return true;
+    return this.#bookResting(taskId,now);
   }
   #bookTurnReleased(job) {
     const task=this.#state.book_tasks.find(t=>t.id===job.book_task_id);
@@ -259,6 +262,12 @@ export class FileQueue {
         (job.status==='sent'?job.reported_at:null)||job.claimed_at||job.created_at)>=BOOK_SILENCE_MS;
   }
   #bookYielded(task,now) {
+    const current=this.#state.jobs.find(job=>job.id===task.job_id)||
+      this.#state.request_receipts.find(receipt=>receipt.job.id===task.job_id)?.job;
+    // A final reader failure plus an unavailable RKB checkpoint is not a
+    // working slot. Keep polling its same ingestion, but let another book use
+    // the profile until RKB makes this checkpoint readable again.
+    if(task.activity?.state==='unavailable'&&MODEL_FINAL.includes(current?.model_status))return true;
     if((task.no_progress_new_chats||0)<2)return false;
     const lastReplacement=Date.parse(task.last_replacement_at||'');
     return Number.isFinite(lastReplacement)&&now-lastReplacement<BOOK_DISCOVERY_SILENCE_MS&&
@@ -677,12 +686,15 @@ export class FileQueue {
   listDevices() {
     return {devices:Object.keys(this.devices).map(id=>this.deviceStatus(id))};
   }
-  #chooseBookDevice() {
+  #chooseBookDevice(excludeTaskId=null) {
+    const now=this.now();
     const candidates=Object.keys(this.devices).map(id=>{
       const slots=this.deviceSettings[id]?.book_slots||0;
-      const assigned=this.#state.book_tasks.filter(task=>task.state==='active'&&task.device_id===id).length;
+      const assigned=this.#state.book_tasks.filter(task=>task.state==='active'&&
+        task.id!==excludeTaskId&&task.device_id===id&&!this.#bookYielded(task,now)&&
+        !this.#bookResting(task.id,now)).length;
       return {id,slots,assigned,ratio:slots?assigned/slots:Infinity};
-    }).filter(item=>item.slots>0);
+    }).filter(item=>item.slots>0&&item.assigned<item.slots);
     candidates.sort((a,b)=>a.ratio-b.ratio||a.assigned-b.assigned||
       (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
     return candidates[0]?.id||null;
@@ -1122,11 +1134,35 @@ export class FileQueue {
       if(!inventory||!Array.isArray(inventory.books))
         throw Error('Invalid RKB import activity inventory');
       const expected={processing:'wait',staged:'continue_pages',finalized:'done',failed:'blocker'};
-      const retryable=new Map(this.#state.book_tasks.filter(task=>
-        task.state==='failed'&&task.terminal_reason==='no_progress_after_two_replacements')
-        .map(task=>[task.books[task.index]?.ingestion_id,task]).filter(([id])=>id));
+      const history=[...this.#state.request_receipts.map(receipt=>receipt.job).filter(Boolean),...this.#state.jobs];
+      const retryable=new Map();
+      const blockedRecovery=new Set();
+      for(const task of this.#state.book_tasks) {
+        if(task.state!=='failed')continue;
+        const currentBook=task.books[task.index];
+        const ingestionId=currentBook?.ingestion_id;
+        if(!ingestionId)continue;
+        const taskJobs=history.filter(job=>job.book_task_id===task.id&&job.book_index===task.index);
+        const explicitFailure=taskJobs.some(job=>job.book_failure_reason==='client_safety_rejection'||
+          job.model_status==='blocked'&&clientSafetyMarker(job.model_summary));
+        if(explicitFailure) {
+          blockedRecovery.add(ingestionId);
+          retryable.delete(ingestionId);
+          continue;
+        }
+        if(blockedRecovery.has(ingestionId))continue;
+        const lastJob=taskJobs.at(-1);
+        const lastAttempt=safeDate(task.last_replacement_at)||safeDate(lastJob?.model_finished_at)||
+          safeDate(lastJob?.created_at);
+        const previous=retryable.get(ingestionId);
+        if(!previous||lastAttempt&&(!previous.lastAttempt||Date.parse(lastAttempt)>Date.parse(previous.lastAttempt)))
+          retryable.set(ingestionId,{task,lastAttempt});
+      }
+      for(const ingestionId of blockedRecovery)retryable.delete(ingestionId);
       const known=new Set(this.#state.book_tasks.flatMap(task=>
         task.books.map(book=>book.ingestion_id)));
+      const activeIds=new Set(this.#state.book_tasks.filter(task=>task.state==='active')
+        .map(task=>task.books[task.index]?.ingestion_id).filter(Boolean));
       const candidates=[];
       for(const item of inventory.books) {
         if(!item||typeof item!=='object'||Array.isArray(item)||
@@ -1136,38 +1172,41 @@ export class FileQueue {
           throw Error('Invalid state/next_action pair in RKB activity inventory');
         if(item.last_operation_at!==null&&item.last_operation_at!==undefined&&!safeDate(item.last_operation_at))
           throw Error('Invalid last_operation_at in RKB activity inventory');
-        const legacy=retryable.get(item.ingestion_id);
-        if((known.has(item.ingestion_id)&&!legacy)||item.state!=='staged'||
+        const recovery=retryable.get(item.ingestion_id);
+        if(activeIds.has(item.ingestion_id)||blockedRecovery.has(item.ingestion_id)||
+          (known.has(item.ingestion_id)&&!recovery)||item.state!=='staged'||
           item.next_action!=='continue_pages') continue;
         const stamp=safeDate(item.last_operation_at);
         if(!stamp||this.now()-Date.parse(stamp)<BOOK_DISCOVERY_SILENCE_MS) continue;
-        if(typeof item.title!=='string'||!item.title.trim())continue;
-        if(legacy) {
-          const lastJob=this.#state.jobs.find(job=>job.id===legacy.job_id)||
-            this.#state.request_receipts.find(receipt=>receipt.job.id===legacy.job_id)?.job;
-          const lastAttempt=safeDate(legacy.last_replacement_at)||safeDate(lastJob?.created_at);
-          if(!lastAttempt||this.now()-Math.max(Date.parse(lastAttempt),Date.parse(stamp))<
-            BOOK_DISCOVERY_SILENCE_MS) continue;
-        }
-        candidates.push({ingestion_id:item.ingestion_id,title:item.title.trim().slice(0,300)});
+        const lastAttempt=Date.parse(recovery?.lastAttempt||'');
+        if(recovery&&(!Number.isFinite(lastAttempt)||
+          this.now()-Math.max(lastAttempt,Date.parse(stamp))<BOOK_DISCOVERY_SILENCE_MS)) continue;
+        const title=typeof item.title==='string'&&item.title.trim()
+          ?item.title.trim().slice(0,300):recovery?.task.books[recovery.task.index]?.title;
+        if(!title)continue;
+        candidates.push({...item,title,recovery_task:recovery?.task||null});
         known.add(item.ingestion_id);
       }
       const jobIds=[];
-      let queued=0;
+      let queued=0,reactivated=0;
+      const now=this.now();
       for(const book of candidates) {
-        const legacy=retryable.get(book.ingestion_id);
-        if(legacy) {
-          legacy.state='active';
-          legacy.terminal_reason=null;
-          legacy.terminal_summary=null;
-          legacy.activity=null;
-          legacy.no_progress_new_chats=0;
-          legacy.no_progress_alert_id=null;
-          legacy.no_progress_notified_id=null;
-          legacy.last_replacement_at=null;
-          legacy.last_enqueue_error=null;
-          legacy.books[legacy.index].title=book.title;
-          queued++;
+        const recovery=book.recovery_task;
+        if(recovery) {
+          const deviceId=this.#chooseBookDevice(recovery.id);
+          if(!deviceId||this.#bookResting(recovery.id,now))continue;
+          recovery.state='active';
+          recovery.device_id=deviceId;
+          recovery.terminal_reason=null;
+          recovery.terminal_summary=null;
+          recovery.activity=null;
+          recovery.no_progress_new_chats=0;
+          recovery.no_progress_alert_id=null;
+          recovery.no_progress_notified_id=null;
+          recovery.last_replacement_at=null;
+          recovery.last_enqueue_error=null;
+          recovery.books[recovery.index].title=book.title;
+          queued++;reactivated++;
           continue;
         }
         try {
@@ -1179,7 +1218,7 @@ export class FileQueue {
             effort:'high',
             device_id:deviceId,
             request_id:'rkb-auto-resume-'+book.ingestion_id,
-            book:{books:[book],continuation_prompt:
+            book:{books:[{ingestion_id:book.ingestion_id,title:book.title}],continuation_prompt:
               'Продолжай полный импорт этой книги до RKB finalized/done. Сначала book_ingest(status); принятые страницы не повторяй.'},
             [BOOK_INTERNAL]:true
           });
@@ -1190,7 +1229,7 @@ export class FileQueue {
         }
       }
       if(queued)await this.#save();
-      return {queued,job_ids:jobIds};
+      return {queued,reactivated,new_tasks:queued-reactivated,job_ids:jobIds};
     });
   }
 
@@ -1264,27 +1303,42 @@ export class FileQueue {
           (Date.parse(job.created_at)>this.now()-5*60_000||job.message==='ChatGPT conversation unavailable; no completion proof')))
         await this.#enqueue({action:'reconcile',job_id:current.id,device_id:task.device_id,
           request_id:'book-observe-'+current.id+'-'+task.activity.checked_at,[BOOK_INTERNAL]:true});
+      if(state!=='unavailable'&&!this.activeBooks().some(book=>book.book_task_id===task.id)) {
+        const deviceId=this.#chooseBookDevice(task.id);
+        if(deviceId)task.device_id=deviceId;
+      }
       await this.#save();
       return this.#bookPublic(task);
     });
   }
   activeBooks() {
     const now=this.now();
-    const active=this.#state.book_tasks.filter(task=>task.state==='active'&&!this.#bookYielded(task,now));
+    const active=this.#state.book_tasks.filter(task=>task.state==='active'&&
+      !this.#bookYielded(task,now)&&!this.#bookResting(task.id,now));
     return Object.keys(this.devices).flatMap(deviceId=>active
       .filter(task=>task.device_id===deviceId)
       .slice(0,this.deviceSettings[deviceId]?.book_slots||0)
       .map(task=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id,device_id:deviceId})));
   }
+  activityBooks() {
+    // Includes yielded/unavailable tasks so their exact RKB checkpoint can
+    // recover without reserving a reader slot or losing the original task.
+    return this.#state.book_tasks.filter(task=>task.state==='active')
+      .map(task=>({book_task_id:task.id,ingestion_id:task.books[task.index].ingestion_id,device_id:task.device_id}));
+  }
   bookPower() {
     const now=this.now();
-    const activeIds=new Set(this.activeBooks().map(book=>book.book_task_id));
+    const active=this.activeBooks();
+    const activeIds=new Set(active.map(book=>book.book_task_id));
     const productive=this.#state.book_tasks.filter(t=>activeIds.has(t.id)&&
       ['staged','processing'].includes(t.activity?.state)&&t.activity.completed_pages>0&&
       now-Date.parse(t.activity.checked_at||'')<=7*60_000&&
       now-Date.parse(t.activity?.last_completed_page_at||'')<BOOK_SILENCE_MS);
     const target=Object.values(this.deviceSettings).reduce((sum,item)=>sum+item.book_slots,0);
-    return {target_books:target,productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
+    const activeByDevice=Object.fromEntries(Object.keys(this.deviceSettings).map(id=>
+      [id,active.filter(book=>book.device_id===id).length]));
+    return {target_books:target,active_books:active.length,active_by_device:activeByDevice,
+      productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
   }
   async closeRetiredBookChats() {
     return this.#run(async()=>{
@@ -1293,9 +1347,10 @@ export class FileQueue {
         const current=history.find(j=>j.id===task.job_id);
         // Do not retire the predecessor until its replacement really arrived.
         if(task.state==='active'&&!(current?.status==='sent'&&current.result_chat_url))continue;
-        const urls=new Set(history.filter(j=>j.book_task_id===task.id&&
-          ['start','continue'].includes(j.action)&&j.status==='sent').map(j=>j.result_chat_url).filter(Boolean));
-        for(const url of urls) {
+        const chats=new Map(history.filter(j=>j.book_task_id===task.id&&
+          ['start','continue'].includes(j.action)&&j.status==='sent'&&j.result_chat_url)
+          .map(j=>[j.result_chat_url,j.device_id]));
+        for(const [url,deviceId] of chats) {
           if(task.state==='active'&&url===current.result_chat_url)continue;
           if(task.state==='active'&&history.some(j=>j.book_task_id===task.id&&j.result_chat_url===url&&
             ['start','continue'].includes(j.action)&&!this.#bookTurnReleased(j)))continue;
@@ -1304,7 +1359,7 @@ export class FileQueue {
             Date.parse(previous.created_at)>this.now()-5*60_000||
             (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
           try {
-            await this.#enqueue({action:'close',chat_url:url,device_id:task.device_id,
+            await this.#enqueue({action:'close',chat_url:url,device_id:deviceId,
               request_id:'book-close-'+chatIdFromUrl(url)+'-'+(previous?.id||task.id),
               book_task_id:task.id,book_index:task.index,[BOOK_INTERNAL]:true});
           } catch(err) {console.error('book tab cleanup',task.id,err.message);}
@@ -1424,10 +1479,11 @@ export class FileQueue {
           if(this.#bookPaused(task.id,now))continue;
           const nextIndex=task.index+1;
           try {
+            const deviceId=this.#chooseBookDevice()||task.device_id;
             const next=await this.#enqueue({action:'start',prompt:bookPrompt(task,nextIndex),
-              device_id:task.device_id,request_id:'book-next-book-'+task.id+'-'+nextIndex,
+              device_id:deviceId,request_id:'book-next-book-'+task.id+'-'+nextIndex,
               book_task_id:task.id,book_index:nextIndex,[BOOK_INTERNAL]:true});
-            task.job_id=next.job_id;task.index=nextIndex;task.activity=null;
+            task.device_id=deviceId;task.job_id=next.job_id;task.index=nextIndex;task.activity=null;
             task.last_replacement_at=null;task.no_progress_new_chats=0;
             task.no_progress_alert_id=null;task.no_progress_notified_id=null;
             task.last_enqueue_error=null;
@@ -1490,15 +1546,17 @@ export class FileQueue {
         if(replacement&&task.last_replacement_at&&
           now-Date.parse(task.last_replacement_at)<BOOK_SILENCE_MS)continue;
         try {
+          const deviceId=this.#chooseBookDevice()||task.device_id;
+          const sameProfile=deviceId===task.device_id;
           const next=await this.#enqueue({action:'start',
-            ...(url?{book_previous_chat_url:url}:{}),prompt:bookPrompt(task,task.index),device_id:task.device_id,
+            ...(url&&sameProfile?{book_previous_chat_url:url}:{}),prompt:bookPrompt(task,task.index),device_id:deviceId,
             request_id:'book-next-'+job.id,book_task_id:task.id,book_index:task.index,
             book_accepted_pages_at_creation:activity?.accepted_pages??null,
             book_completed_pages_at_creation:activity?.completed_pages??null,book_replacement:replacement,
             book_stale:silent,[BOOK_INTERNAL]:true});
           if(retry)console.log(JSON.stringify({event:'book_safety_retry',book_task_id:task.id,
             refused_job_id:job.id,job_id:next.job_id,ingestion_id:task.books[task.index].ingestion_id}));
-          task.job_id=next.job_id;task.last_enqueue_error=null;
+          task.device_id=deviceId;task.job_id=next.job_id;task.last_enqueue_error=null;
           if(replacement)task.last_replacement_at=new Date(now).toISOString();
           changed=true;
         } catch(err){task.last_enqueue_error=err.message;changed=true;}
