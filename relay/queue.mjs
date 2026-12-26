@@ -1125,6 +1125,13 @@ export class FileQueue {
         execution:this.#execution(j,now),last_report_at:j.model_last_report_at||j.model_started_at||null})),
       below_minimum_since:iso(c.below_since),last_reminder_at:iso(c.last_reminder_at),opened_at:iso(c.opened_at)};
   }
+  // Keep persistent-goal scheduling independent from slower RKB polling.
+  async tickGoals() {
+    return this.#run(async()=>{
+      if(await this.#driveGoals(this.now())) await this.#save();
+    });
+  }
+
   // Runs about once a minute: silence and coordination checks.
   async tick() {
     return this.#run(async()=>{

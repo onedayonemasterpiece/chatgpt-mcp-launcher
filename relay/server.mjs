@@ -266,6 +266,8 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
   // Book tasks share the existing queue and relay timer; no external driver.
   let bookTicking=false,bookPolledAt=0;
   async function relayTick() {
+    // Goal cadence must not wait behind the optional, sequential RKB HTTP polling.
+    await queue.tickGoals();
     if(bookTicking)return;
     bookTicking=true;
     try {
