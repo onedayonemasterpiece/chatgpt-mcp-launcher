@@ -1731,9 +1731,11 @@ export class FileQueue {
           this.#bookPaused(candidate.book_task_id,now))continue;
         if(shared&&candidate.book_task_id) {
           const slots=this.deviceSettings[deviceId]?.book_slots||0;
-          const assigned=this.#state.book_tasks.filter(task=>task.state==='active'&&
-            task.id!==candidate.book_task_id&&task.device_id===deviceId&&
-            !this.#bookYielded(task,now)&&!this.#bookResting(task.id,now)).length;
+          // Count only tasks admitted to the bounded activeBooks cohort.
+          // The durable registry also contains overflow waiters; counting all
+          // active rows here can deadlock every shared start at capacity.
+          const assigned=this.activeBooks().filter(book=>
+            book.device_id===deviceId&&book.book_task_id!==candidate.book_task_id).length;
           if(!slots||assigned>=slots)continue;
         }
         if(candidate.action==='book_stop') {
