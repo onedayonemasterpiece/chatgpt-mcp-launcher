@@ -474,7 +474,7 @@ test('unknown start without URL reconciles only a unique exact marker in already
     evidence_kind:'user_message_marker',execution_evidence:'page_completed'});
   for(const [name,matches,unreadable,delivered] of [
     ['single',[17],null,true],['missing',[],null,false],
-    ['ambiguous',[17,18],null,false],['unreadable',[17],18,true],
+    ['ambiguous',[17,18],null,false],['unreadable',[17],18,false],
     ['unreadable-no-match',[],18,false],
   ]) {
     const q=new FileQueue(join(dir,name+'.json'),{desktop:'test-'+'x'.repeat(32)});
@@ -510,6 +510,57 @@ test('unknown start without URL reconciles only a unique exact marker in already
     assert.deepEqual(f.calls.verifyJobs,[original.id,original.id],'same exact job marker');
     assert.equal(JSON.stringify(result).includes('Original only'),false);
   }
+});
+
+test('truncated reconciliation scan never claims a unique marker outside the inspected subset',async()=>{
+  const marker=url=>({status:'read',chat_url:url,delivery_evidence:'sent',
+    evidence_kind:'user_message_marker',execution_evidence:'page_completed'});
+  const tabs=Array.from({length:14},(_,index)=>({
+    id:index+1,url:index===13||index===0?OTHER:CHAT,lastAccessed:index+1,
+  }));
+  const f=fixture(tabs,{recoveryByTab:{
+    14:marker(OTHER),
+    1:marker(OTHER),
+  }});
+  const result=await f.execute({action:'reconcile',verify_job_id:'mayak-original-start'});
+  assert.equal(result.status,'read');
+  assert.equal(result.delivery_evidence,'unknown');
+  assert.equal(result.chat_url,null);
+  assert.match(result.message,/scan truncated/);
+  assert.equal(f.calls.verifyJobs.length,12,'only twelve most recently accessed conversations are inspected');
+  assert.ok(f.calls.verifyJobs.every(id=>id==='mayak-original-start'));
+  assert.equal(f.calls.injections.length,24,'one bounded read-only driver call per inspected tab');
+  assert.deepEqual(f.calls.created,[],'no new chat');
+  assert.deepEqual(f.calls.updated,[],'no old tab is focused or navigated');
+  assert.equal(f.calls.driverActions.length,12);
+  assert.ok(f.calls.driverActions.every(action=>action==='reconcile'));
+});
+
+test('one stalled reconciliation probe stops the scan within five seconds and keeps delivery unknown',async()=>{
+  const f=fixture([
+    {id:17,url:CHAT,lastAccessed:1},
+    {id:18,url:OTHER,lastAccessed:2},
+  ],{
+    hangAt:2,
+    recoveryByTab:{17:{status:'read',chat_url:CHAT,delivery_evidence:'sent',
+      evidence_kind:'user_message_marker',execution_evidence:'page_completed'}},
+  });
+  const pending=f.execute({action:'reconcile',verify_job_id:'mayak-original-start'});
+  for(let i=0;i<100 && f.deadlines.size===0;i++) await Promise.resolve();
+  assert.equal(f.deadlines.size,1,'a single read-only probe has one deadline');
+  assert.ok(f.calls.delays.includes(5000),'reconciliation probes are bounded to five seconds');
+  f.fireDeadline();
+  const result=await pending;
+  assert.equal(result.delivery_evidence,'unknown');
+  assert.equal(result.chat_url,null);
+  assert.match(result.message,/scan incomplete/);
+  assert.deepEqual(f.calls.injections,[18,18],'the scan stops on the first stalled newest tab');
+  assert.deepEqual(f.calls.created,[]);
+  assert.deepEqual(f.calls.updated,[]);
+  assert.deepEqual(f.calls.driverActions||[],[],'a timed-out script never yields positive evidence');
+  f.releaseScript();
+  for(let i=0;i<20;i++) await Promise.resolve();
+  assert.deepEqual(f.calls.injections,[18,18],'late script completion does not resume a stale scan');
 });
 
 test('read reuses the conversation tab and passes the reply through',async()=>{

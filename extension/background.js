@@ -417,21 +417,39 @@ async function execute(job) {
     // Scan existing conversations only; the page driver returns marker evidence, never text.
     const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/c/*'}))
       .filter(t=>Number.isInteger(t.id)&&validChatUrl(t.url));
+    const maxTabs=12;
+    const scanTruncated=tabs.length>maxTabs;
+    const scanTabs=tabs.slice()
+      .sort((a,b)=>(Number(b.lastAccessed)||0)-(Number(a.lastAccessed)||0))
+      .slice(0,maxTabs);
     const matches=new Map();
     const script=driverScript();
-    for(const tab of tabs) {
+    let scanIncomplete=false;
+    for(const tab of scanTabs) {
       try {
-        const found=(await runDriver(script,tab,job))?.result;
-        if(!found||found.status!=='read')continue;
+        const found=(await runDriver(script,tab,job,{timeoutMs:5000}))?.result;
+        if(!found||found.status!=='read') {
+          scanIncomplete=true;
+          break;
+        }
         if(found.delivery_evidence!=='sent')continue;
         if(!['user_message_marker','conversation_marker'].includes(found.evidence_kind)||
           !sameConversationUrl(found.chat_url,tab.url))continue;
         matches.set(new URL(found.chat_url).pathname.replace(/\/+$/,''),found);
-      } catch { /* Unreadable tabs supply no positive marker. */ }
+      } catch {
+        // Stop on the first unreadable/slow tab. Continuing a serial walk can
+        // monopolize the profile's only poller; incomplete evidence stays unknown.
+        scanIncomplete=true;
+        break;
+      }
     }
-    if(matches.size!==1)return {status:'read',chat_url:null,
+    if(scanIncomplete||scanTruncated||matches.size!==1)return {status:'read',chat_url:null,
       delivery_evidence:'unknown',evidence_kind:'unconfirmed',execution_evidence:'unknown',
-      message:'No unique verified marker in already-open ChatGPT conversations'};
+      message:scanTruncated
+        ? 'Only the 12 most recent open ChatGPT conversations were inspected; scan truncated, delivery remains unknown'
+        : scanIncomplete
+          ? 'A conversation was unreadable or timed out; scan incomplete, delivery remains unknown'
+          : 'No unique verified marker was found in already-open ChatGPT conversations'};
     const found=[...matches.values()][0];
     return {status:'read',chat_url:found.chat_url,delivery_evidence:'sent',
       evidence_kind:found.evidence_kind,
