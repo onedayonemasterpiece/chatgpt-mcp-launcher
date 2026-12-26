@@ -52,6 +52,7 @@ function fixture(openTabs=[],opts={}) {
       }
       if(calls.injections.length===opts.hangAt) return new Promise(resolve=>{releaseScript=resolve;});
       if(params.files) return [];
+      calls.driverActions=(calls.driverActions||[]).concat(params.args[0].action);
       if(params.args[0].action==='probe') return [{result:opts.probeByTab?.[params.target.tabId]||opts.probe||{draft:false,answering:false}}];
       if(opts.frameRemovedOnce && !calls.frameRemoved && ['start','continue'].includes(params.args[0].action)) {
         calls.frameRemoved=true;
@@ -72,7 +73,7 @@ function fixture(openTabs=[],opts={}) {
   const random=Object.create(Math);
   if(opts.random!==undefined) random.random=()=>opts.random;
   const sandbox={chrome,URL,Date,Number,Math:random,AbortController,
-    setTimeout:(cb,ms)=>{calls.delays.push(ms);if(ms===180000||ms===900000){const id={};deadlines.set(id,cb);return id;}Promise.resolve().then(cb);return 1;},
+    setTimeout:(cb,ms)=>{calls.delays.push(ms);if(ms===5000||ms===180000||ms===900000){const id={};deadlines.set(id,cb);return id;}Promise.resolve().then(cb);return 1;},
     clearTimeout:id=>deadlines.delete(id),fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
   return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,calls,getReads:()=>reads,
@@ -322,10 +323,10 @@ test('start tries one fresh tab when a reused New chat develops a draft after pr
   assert.equal(f.calls.created.length,1);
   assert.equal(f.calls.created[0].url,HOME);
   assert.deepEqual(f.calls.injections,[32,32,32,32,100,100]);
-  assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[2500,2500]);
+  assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[5000,2500,2500]);
 });
 
-test('start skips home tabs with drafts and reuses an empty home tab',async()=>{
+test('start probes only the newest home tab and creates fresh when it is unsafe',async()=>{
   const f=fixture([{id:33,url:HOME},{id:32,url:HOME}],{
     probeByTab:{
       32:{draft:true,answering:false},
@@ -334,9 +335,38 @@ test('start skips home tabs with drafts and reuses an empty home tab',async()=>{
   });
   const result=await f.execute({action:'start',prompt:'New conversation',effort:'auto'});
   assert.equal(result.status,'sent');
-  assert.deepEqual(f.calls.created,[]);
-  assert.deepEqual(f.calls.updated,[{id:33,active:true}]);
-  assert.deepEqual(f.calls.injections,[32,32,33,33,33,33]);
+  assert.equal(f.calls.created.length,1);
+  assert.equal(f.calls.created[0].url,HOME);
+  assert.deepEqual(f.calls.updated,[],'older safe tabs are not focused when the newest tab is unsafe');
+  assert.equal(f.calls.removed,undefined,'existing tabs and drafts remain untouched');
+  assert.deepEqual(f.calls.injections,[32,32,100,100],'one bounded probe then one fresh-tab send');
+});
+
+test('a stalled home-tab probe times out quickly and sends once in a fresh tab',async()=>{
+  const f=fixture([{id:32,url:HOME}],{hangAt:2,random:0.5});
+  const pending=f.execute({action:'start',prompt:'Continue the registered book task'});
+  for(let i=0;i<100 && f.deadlines.size===0;i++) await Promise.resolve();
+  assert.equal(f.deadlines.size,1,'the read-only probe has one bounded deadline');
+  assert.ok(f.calls.delays.includes(5000),'home-tab probe uses a 5-second deadline');
+  f.fireDeadline();
+
+  const result=await pending;
+  assert.equal(result.status,'sent');
+  assert.equal(f.calls.created.length,1);
+  assert.equal(f.calls.created[0].url,HOME);
+  assert.equal(f.calls.created[0].active,true);
+  assert.deepEqual(f.calls.updated,[],'the slow existing tab is never focused');
+  assert.equal(f.calls.removed,undefined,'the existing tab is never closed');
+  assert.deepEqual(f.calls.injections,[32,32,100,100],
+    'one timed-out read-only probe and exactly one fresh-tab send');
+  assert.deepEqual(f.calls.driverActions,['start'],'only the fresh tab receives the Send action');
+  assert.equal(f.deadlines.size,0,'probe timeout is cleaned up');
+
+  // A late read-only probe may finish after timeout, but cannot create or send again.
+  f.releaseScript();
+  for(let i=0;i<20;i++) await Promise.resolve();
+  assert.deepEqual(f.calls.driverActions,['start']);
+  assert.equal(f.calls.created.length,1);
 });
 
 test('start opens a fresh tab when existing home tabs contain drafts, active replies or unreadable state',async()=>{
@@ -356,8 +386,8 @@ test('start opens a fresh tab when existing home tabs contain drafts, active rep
   assert.equal(f.calls.created[0].active,true);
   assert.deepEqual(f.calls.updated,[],'existing tabs are not focused or reused');
   assert.equal(f.calls.removed,undefined,'existing tabs are never closed');
-  assert.deepEqual(f.calls.injections,[34,34,33,33,32,32,100,100],
-    'only read-only probes touch old tabs; Send targets the new tab');
+  assert.deepEqual(f.calls.injections,[34,34,100,100],
+    'only the newest home tab is probed; Send targets the new tab');
 });
 
 test('each start opens its own fresh tab when every existing home tab has a draft',async()=>{
