@@ -138,8 +138,8 @@ test('persistent goal cadence is serviced while an RKB activity read is still pe
   assert.equal(second.status,'claimed');
 });
 
-test('persistent goal starts use both healthy pollers and keep predecessor closes on the owning profile',async t=>{
-  const dir=await mkdtemp(join(tmpdir(),'launcher-goal-shared-pollers-'));
+test('persistent goal starts stay pinned to the configured profile when another poller is less loaded',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-goal-pinned-profile-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   let now=Date.parse('2026-01-01T00:00:00.000Z');
   const file=join(dir,'queue.json');
@@ -154,31 +154,23 @@ test('persistent goal starts use both healthy pollers and keep predecessor close
       runtime_loaded_at:new Date().toISOString(),updater:{state:'error',error_code:'updater_already_running'},
     },active);
   }
-  const configured=await queue.goalSet({goal_id:'shared-goal',goal_prompt:GOAL_PROMPT,
+  const configured=await queue.goalSet({goal_id:'pinned-goal',goal_prompt:GOAL_PROMPT,
     interval_minutes:12,device_id:'desktop',lanes:[{id:'main'}]});
   const first=await queue.claim('desktop');
   assert.equal(first.id,configured.lanes[0].last_job_id);
   assert.equal(first.action,'start');
   assert.equal(first.device_id,'desktop');
+  assert.equal(await queue.claim('fregat'),null,'the idle profile must not take a persistent-goal window configured for desktop');
+  await queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
 
   now+=12*60_000;
   await queue.tick();
-  const secondId=queue.goalStatus('shared-goal').lanes[0].last_job_id;
+  const secondId=queue.goalStatus('pinned-goal').lanes[0].last_job_id;
   assert.notEqual(secondId,first.id);
-  const second=await queue.claim('fregat');
-  assert.equal(second.id,secondId,'the unpinned persistent-goal start is claimable by the other healthy profile');
-  assert.equal(second.device_id,'fregat');
-
-  await queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
-  await queue.report('fregat',{job_id:second.id,status:'sent',chat_url:CHAT_TWO});
-  now+=12*60_000+1;
-  await queue.tick();
-  const third=await queue.claim('fregat');
-  assert.equal(third.action,'start');
-  const predecessor=await queue.claim('desktop');
-  assert.equal(predecessor.action,'close');
-  assert.equal(predecessor.chat_url,CHAT_ONE,'predecessor cleanup remains on the Chrome profile that owns that conversation');
-  assert.equal(predecessor.device_id,'desktop');
+  assert.equal(await queue.claim('fregat'),null,'later goal windows remain pinned even when the other poller is idle');
+  const second=await queue.claim('desktop');
+  assert.equal(second.id,secondId);
+  assert.equal(second.device_id,'desktop');
 });
 
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{

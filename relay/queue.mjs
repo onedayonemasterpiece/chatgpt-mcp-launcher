@@ -1056,8 +1056,8 @@ export class FileQueue {
         if(Number.isFinite(due)&&due>now)continue;
         const sequence=(lane.run_count||0)+1;
         try {
-          const job=await this.#enqueueAutoStartWithinRun({prompt:this.#goalPrompt(goal,lane),
-            request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
+          const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
+            device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
             goal_id:goal.goal_id,goal_lane_id:lane.id});
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
@@ -1096,8 +1096,7 @@ export class FileQueue {
           now-Date.parse(previous.created_at)<5*60_000||
           (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
         try {
-          const owner=this.deviceForChat(url)||goal.device_id;
-          await this.#enqueue({action:'close',chat_url:url,device_id:owner,
+          await this.#enqueue({action:'close',chat_url:url,device_id:goal.device_id,
             request_id:'goal-close-'+lane.id+'-'+chatIdFromUrl(url)+'-'+(previous?.id||goal.goal_id),
             goal_id:goal.goal_id,goal_lane_id:lane.id});
           changed=true;
