@@ -90,6 +90,54 @@ test('serial goal keeps launching on cadence, closes predecessors safely, and st
   assert.equal(remaining.lanes[0].run_count,2,'goal_done prevents a third window');
 });
 
+test('persistent goal cadence is serviced while an RKB activity read is still pending',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-goal-rkb-stall-'));
+  const file=join(dir,'queue.json');
+  let now=Date.parse('2026-01-01T00:00:00.000Z');
+  let resolveReaderStarted;
+  const readerStarted=new Promise(resolve=>{resolveReaderStarted=resolve;});
+  let inventoryReads=0;
+  const {server,queue}=await makeRelay({
+    file,mcpToken:'m'.repeat(32),devices:{desktop:DEVICE},
+    queueOptions:{now:()=>now},deliveryMs:1000,tickMs:5,
+    bookActivityReader:async(...args)=>{
+      if(args.length===0) {
+        inventoryReads++;
+        resolveReaderStarted();
+        return await new Promise(()=>{}); // simulate an RKB inventory request that never returns
+      }
+      return {state:'unavailable'};
+    },
+    bookNotifier:null,
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{
+    await new Promise(resolve=>server.close(resolve));
+    await rm(dir,{recursive:true,force:true});
+  });
+  await Promise.race([readerStarted,new Promise((_,reject)=>setTimeout(()=>reject(new Error('RKB poll did not start')),1000))]);
+
+  const configured=await queue.goalSet({goal_id:'rkb-stall-independent',goal_prompt:GOAL_PROMPT,interval_minutes:12,lanes:[{id:'main'}]});
+  const first=await queue.claim('desktop');
+  assert.equal(first.id,configured.lanes[0].last_job_id);
+  await queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+  await queue.modelReport({job_id:first.id,status:'started',summary:'First window is active'});
+
+  now+=12*60_000;
+  const deadline=Date.now()+1000;
+  let status=queue.goalStatus('rkb-stall-independent');
+  while(status.lanes[0].last_job_id===first.id&&Date.now()<deadline) {
+    await new Promise(resolve=>setTimeout(resolve,5));
+    status=queue.goalStatus('rkb-stall-independent');
+  }
+  assert.notEqual(status.lanes[0].last_job_id,first.id,
+    'the next goal window is enqueued even though the previous RKB inventory read has not returned');
+  assert.equal(inventoryReads,1,'the stalled RKB reader is not duplicated or overlapped');
+  const second=await queue.claim('desktop');
+  assert.equal(second.id,status.lanes[0].last_job_id);
+  assert.equal(second.status,'claimed');
+});
+
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{
   const f=await fixture(t);
   const goal=await f.queue.goalSet({goal_id:'parallel-example',goal_prompt:GOAL_PROMPT,interval_minutes:30,
