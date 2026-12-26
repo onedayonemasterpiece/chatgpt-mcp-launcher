@@ -40,10 +40,37 @@ Set-Content -LiteralPath (Join-Path $Root 'receipt.txt') -Value $Root -NoNewline
     throw 'Permanent failures must not be retried'
   }
   Write-Host 'PASS: transient network failures retry; permanent failures stop immediately'
+  $scheduleCurrentDefinition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Schedule-IsCurrent'}, $true)
+  if(!$scheduleCurrentDefinition) { throw 'Schedule-IsCurrent helper is missing' }
+  . ([scriptblock]::Create($scheduleCurrentDefinition.Extent.Text))
   $definition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Schedule'}, $true)
   . ([scriptblock]::Create($definition.Extent.Text))
-  Install-Schedule
+
+  # Simulate the legacy installed task: same 15-minute repetition, but no
+  # catch-up flag and no user-logon trigger. The normal updater check must
+  # recognise it as stale and replace it before network access.
+  $oldAction = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument '-NoProfile -NonInteractive -Command "exit 0"'
+  $oldTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval ([TimeSpan]::FromMinutes(15))
+  $oldSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+  $oldUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $oldPrincipal = New-ScheduledTaskPrincipal -UserId $oldUser -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName $taskName -Action $oldAction -Trigger $oldTrigger -Settings $oldSettings -Principal $oldPrincipal -Force | Out-Null
+  if(Schedule-IsCurrent) { throw 'Legacy updater task must be recognised as stale' }
+  if(!(Schedule-IsCurrent)) { Install-Schedule }
+  if(!(Schedule-IsCurrent)) { throw 'Scheduled updater migration did not install the recovery triggers' }
   $task = Get-ScheduledTask -TaskName $taskName
+  if (!$task.Settings.StartWhenAvailable) {
+    throw 'Updater must catch up when a scheduled run was missed while the machine or network was unavailable'
+  }
+  $timeTriggers = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' })
+  $logonTriggers = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
+  if ($timeTriggers.Count -ne 1 -or $timeTriggers[0].Repetition.Interval -ne 'PT15M') {
+    throw 'Updater must retain its recurring 15-minute time trigger'
+  }
+  $expectedUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  if ($logonTriggers.Count -ne 1 -or $logonTriggers[0].UserId -ne $expectedUser) {
+    throw 'Updater must run for the installing user after the next interactive logon'
+  }
   if ($task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries) {
     throw 'Updater must not be stopped or refused just because the laptop is on battery'
   }

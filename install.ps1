@@ -95,11 +95,27 @@ function Install-Schedule {
   if(!(Test-Path -LiteralPath $updater -PathType Leaf)) { throw 'updater_script_missing' }
   $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$updater+'" -Check -Root "'+$Root+'"'
   $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument $arguments
-  $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval ([TimeSpan]::FromMinutes(15))
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-  $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+  $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $timeTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval ([TimeSpan]::FromMinutes(15))
+  $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+  $trigger = @($timeTrigger,$logonTrigger)
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+  $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-  Write-Host 'Scheduled update check installed (every 15 minutes).'
+  Write-Host 'Scheduled update check installed (every 15 minutes, catch-up and logon enabled).'
+}
+function Schedule-IsCurrent {
+  try {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $timeTriggers = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' })
+    $logonTriggers = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
+    return [bool]($task.Settings.StartWhenAvailable -and
+      $timeTriggers.Count -eq 1 -and $timeTriggers[0].Repetition.Interval -eq 'PT15M' -and
+      $logonTriggers.Count -eq 1 -and $logonTriggers[0].UserId -eq $userId)
+  } catch {
+    return $false
+  }
 }
 function Install-UpdateProtocol {
   if(!(Test-Path -LiteralPath $updater -PathType Leaf)) { throw 'update_handler_missing' }
@@ -205,6 +221,8 @@ try {
   $mutex = [System.Threading.Mutex]::new($false,'Local\ChatGPTMcpLauncherPublicUpdate')
   $lockHeld = $mutex.WaitOne(0)
   if(!$lockHeld) { throw 'updater_already_running' }
+  if((Test-Path -LiteralPath $updater -PathType Leaf) -and
+    ($Install -or $Manual -or !(Schedule-IsCurrent))) { Install-Schedule }
 
   # Report progress immediately, including when no archive download is needed.
   Report-Status 'checking'
@@ -281,7 +299,8 @@ try {
     Report-Status 'updated'
     Write-Host ('Installed GitHub revision: '+$targetRevision)
   }
-  if($Install -or $Manual) { Install-Schedule }
+  # A scheduled check after an in-place updater replacement repairs any legacy task.
+  if(!(Schedule-IsCurrent)) { Install-Schedule }
   # Self-heal the native button handler on normal scheduled/manual checks too.
   Install-UpdateProtocol
   Write-Host ('Chrome unpacked extension: '+$ext)
