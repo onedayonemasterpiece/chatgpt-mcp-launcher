@@ -463,22 +463,23 @@ export class FileQueue {
       status:this.deviceStatus(id),
     })).filter(item=>item.status.online&&item.status.commands_enabled===true&&
       item.status.heartbeat_current_session&&item.status.active_revision&&
-      item.status.installed_revision===item.status.active_revision&&item.status.runtime_integrity==='ok');
+      item.status.runtime_integrity==='ok');
     candidates.sort((a,b)=>a.pending-b.pending||
       (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
     return candidates[0]?.id||(Object.hasOwn(this.devices,'desktop')?'desktop':Object.keys(this.devices)[0]);
   }
+  #enqueueAutoStartWithinRun(args={}) {
+    const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
+    // Preserve idempotency across automatic routing: a replay must return the
+    // original device's receipt rather than being sent to the other profile.
+    const existing=requestId&&(
+      this.#state.jobs.find(job=>job.request_id===requestId)||
+      this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
+    const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
+    return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
+  }
   async enqueueAutoStart(args={}) {
-    return this.#run(()=>{
-      const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
-      // Preserve idempotency across automatic routing: a replay must return the
-      // original device's receipt rather than being sent to the other profile.
-      const existing=requestId&&(
-        this.#state.jobs.find(job=>job.request_id===requestId)||
-        this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
-      const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
-      return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
-    });
+    return this.#run(()=>this.#enqueueAutoStartWithinRun(args));
   }
   async #enqueue(args) {
       const action=args.action;

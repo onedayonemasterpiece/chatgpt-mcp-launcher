@@ -333,7 +333,11 @@ try {
   }
   $code = ($code -replace '[^A-Za-z0-9_-]','_').ToLowerInvariant()
   if($code.Length -gt 60 -or $code.Length -lt 1) {$code='updater_failed'}
-  try { Report-Status 'error' $code } catch {}
+  # A contender that did not acquire the mutex must not overwrite the
+  # checking/final status owned by the updater that is already running.
+  try {
+    if($lockHeld -or $code -ne 'updater_already_running') { Report-Status 'error' $code }
+  } catch {}
   Write-Host ('Installer/update failed: '+$code)
   exit 1
 } finally {

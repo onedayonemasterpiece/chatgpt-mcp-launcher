@@ -138,6 +138,41 @@ test('persistent goal cadence is serviced while an RKB activity read is still pe
   assert.equal(second.status,'claimed');
 });
 
+test('persistent goal starts stay pinned to the configured profile when another poller is less loaded',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-goal-pinned-profile-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  let now=Date.parse('2026-01-01T00:00:00.000Z');
+  const file=join(dir,'queue.json');
+  const queue=new FileQueue(file,{desktop:DEVICE,fregat:'f'.repeat(32)},{now:()=>now});
+  await queue.initialize();
+  const active='a'.repeat(40),installed='b'.repeat(40);
+  for(const device_id of ['desktop','fregat']) {
+    await queue.observeHeartbeat(device_id,{
+      type:'heartbeat',schema_version:1,commands_enabled:true,
+      active_revision:active,installed_revision:installed,
+      manifest_version:'0.4.0',runtime_integrity:'ok',
+      runtime_loaded_at:new Date().toISOString(),updater:{state:'error',error_code:'updater_already_running'},
+    },active);
+  }
+  const configured=await queue.goalSet({goal_id:'pinned-goal',goal_prompt:GOAL_PROMPT,
+    interval_minutes:12,device_id:'desktop',lanes:[{id:'main'}]});
+  const first=await queue.claim('desktop');
+  assert.equal(first.id,configured.lanes[0].last_job_id);
+  assert.equal(first.action,'start');
+  assert.equal(first.device_id,'desktop');
+  assert.equal(await queue.claim('fregat'),null,'the idle profile must not take a persistent-goal window configured for desktop');
+  await queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+
+  now+=12*60_000;
+  await queue.tick();
+  const secondId=queue.goalStatus('pinned-goal').lanes[0].last_job_id;
+  assert.notEqual(secondId,first.id);
+  assert.equal(await queue.claim('fregat'),null,'later goal windows remain pinned even when the other poller is idle');
+  const second=await queue.claim('desktop');
+  assert.equal(second.id,secondId);
+  assert.equal(second.device_id,'desktop');
+});
+
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{
   const f=await fixture(t);
   const goal=await f.queue.goalSet({goal_id:'parallel-example',goal_prompt:GOAL_PROMPT,interval_minutes:30,

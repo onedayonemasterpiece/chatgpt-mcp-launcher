@@ -74,11 +74,13 @@ test('running worker SHA is distinct from disk marker and posted when disabled',
   assert.equal(again.idle,true);
   assert.equal(f.events.polls,1);
   f.setInstalled('b'.repeat(40));
-  const mismatch=await f.sandbox.poll();
-  assert.equal(mismatch.commands_blocked,true);
-  assert.equal(mismatch.version.active_revision,REV);
-  assert.equal(mismatch.version.installed_revision,'b'.repeat(40));
-  assert.equal(f.events.polls,1);
+  const markerMismatch=await f.sandbox.poll();
+  assert.equal(markerMismatch.idle,true,'an installed revision change alone does not block a verified loaded runtime');
+  assert.equal(markerMismatch.version.active_revision,REV);
+  assert.equal(markerMismatch.version.installed_revision,'b'.repeat(40));
+  assert.equal(markerMismatch.version.runtime_integrity,'ok');
+  assert.equal(f.events.polls,2,'the old but intact worker still polls for queued tasks');
+  assert.equal(f.events.reloads,1,'the existing updater/reload path still notices the newer marker');
 });
 
 test('changed driver bytes block commands even when revision markers match',async()=>{

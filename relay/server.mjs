@@ -427,13 +427,12 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
         }
         queue.observeDevice(deviceId,req.headers['x-launcher-revision']);
         if (url.pathname==='/device/poll' && req.method==='GET') {
-          // Fail closed: old/unverified Chrome workers can report their heartbeat
-          // but cannot claim work until they prove a loaded & matching build
-          // during the current relay process lifetime.
+          // Delivery requires a fresh authenticated heartbeat, explicit opt-in,
+          // and an intact loaded runtime. The revision header binds this poll to
+          // that heartbeat; being older than disk/main is not a delivery blocker.
           const status=queue.deviceStatus(deviceId);
           const verified=status.heartbeat_current_session &&
             status.commands_enabled===true && status.active_revision &&
-            status.installed_revision===status.active_revision &&
             req.headers['x-launcher-revision']===status.active_revision &&
             status.runtime_integrity==='ok';
           return send(res,200,{job:verified ? await queue.claim(deviceId) : null});
