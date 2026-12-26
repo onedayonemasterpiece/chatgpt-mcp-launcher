@@ -716,6 +716,38 @@ test('the owner queue accepts up to eleven independent book slots and rejects a 
   assert.equal(f.q.bookPower().target_books,11);
 });
 
+test('shared claim admits an in-slot book when overflow task records exceed device capacity',async t=>{
+  const f=await fixture(t,{bookConcurrency:11});
+  const ids=Array.from({length:12},(_,index)=>
+    'bbbbbbbb-cccc-4ddd-8eee-'+String(index+1).padStart(12,'0'));
+  const jobs=[];
+  for(let index=0;index<ids.length;index++)
+    jobs.push(await f.start([{ingestion_id:ids[index]}],'over-capacity-'+index));
+
+  assert.equal(f.q.activeBooks().length,11);
+  assert.deepEqual(f.q.activeBooks().map(book=>book.ingestion_id),ids.slice(0,11));
+  assert.equal(f.q.status(jobs[11].job_id).book_task.state,'active',
+    'the overflow task stays durable and unmerged');
+
+  // Relay restart migrates every unclaimed internal book start into the
+  // shared pool. The first 11 occupy real slots; the 12th is an overflow waiter.
+  const recovered=new FileQueue(f.file,{desktop:DEVICE},{now:f.now,bookConcurrency:11});
+  await recovered.initialize();
+  assert.equal(recovered.status(jobs[0].job_id).status,'queued');
+  assert.equal(recovered.status(jobs[11].job_id).status,'queued');
+
+  const claimed=await recovered.claim('desktop');
+  assert.equal(claimed.id,jobs[0].job_id,
+    'an overflow record must not consume capacity reserved by the admitted 11');
+  assert.equal(recovered.status(jobs[0].job_id).status,'claimed');
+  assert.equal(recovered.activeBooks().length,11,
+    'claiming a start does not exceed the 11-book slot limit');
+  assert.equal(recovered.activeBooks().some(book=>book.ingestion_id===ids[11]),false,
+    'the twelfth book still waits for a real slot');
+  assert.equal(await recovered.claim('desktop'),null,
+    'one Chrome profile remains a serial browser executor');
+});
+
 test('two Chrome devices split one common RKB pool across 11+11 slots',async t=>{
   let time=Date.parse('2026-10-30T06:00:00Z');
   const devices={
