@@ -562,15 +562,17 @@ async function poll() {
     // progress, so on its own it may never get a turn.
     if(version.update_state!=='current') await checkDevReload({fromPoll:true});
     if(!config.enabled) return {commands_disabled:true,heartbeat_sent:true,version};
-    if(version.update_state!=='current') return {
-      commands_blocked:true,reason:'Running version is not verified against installed files',
+    // Revision age or an installed-marker mismatch must not stop task delivery.
+    // Only an actually inconsistent loaded runtime is unsafe to execute.
+    if(version.runtime_integrity!=='ok') return {
+      commands_blocked:true,reason:'Loaded extension files failed runtime integrity verification',
       heartbeat_sent:true,version,
     };
     let completed;
     for(;;) {
       config=(await api.get('config')).config;
       if(!config?.enabled)return completed||{commands_disabled:true};
-      if(completed&&(await sendHeartbeat(config)).update_state!=='current')return completed;
+      if(completed&&(await sendHeartbeat(config)).runtime_integrity!=='ok')return completed;
       const data=await relayFetch(config,'GET','/device/poll');
       const job=data.job;
       if(!job) return completed||{idle:true,heartbeat_sent:true,version};

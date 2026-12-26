@@ -44,7 +44,7 @@ test('MCP -> local Chrome queue protocol, idempotency, security, persistence',as
  assert.equal(legacy.data.job,null,'unverified legacy extension must never consume queued jobs');
  const ready=await req('/device/report','POST',JSON.stringify({
    type:'heartbeat',schema_version:1,commands_enabled:true,
-   active_revision:'a'.repeat(40),installed_revision:'a'.repeat(40),
+   active_revision:'a'.repeat(40),installed_revision:'b'.repeat(40),
    manifest_version:'0.2.0',runtime_integrity:'ok',
    runtime_loaded_at:new Date().toISOString(),updater:{state:'current'},
  }),{...devHeaders,'X-Launcher-Revision':'a'.repeat(40),'Content-Type':'application/json'});

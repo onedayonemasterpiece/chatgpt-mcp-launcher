@@ -93,7 +93,7 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
         const body=JSON.parse(options.body);reports.push(body);return {ok:true};
       }}),
     });
-    f.sandbox.runningVersion=async()=>({update_state:'current'});
+    f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
     const pending=f.sandbox.poll();
     for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await Promise.resolve();
     assert.equal(f.calls.injections.length,hangAt);
@@ -166,7 +166,7 @@ test('book Stop waits for a committed ChatGPT host before injecting through poll
       reports.push(JSON.parse(options.body));return {ok:true};
     }}),
   });
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
   const result=await f.sandbox.poll();
   assert.equal(result.status,'stopped','never inject into a transient off-host document');
   assert.deepEqual(f.calls.created.map(t=>t.url),[CHAT]);
@@ -190,7 +190,7 @@ test('injection denial reports current tab categories without disclosing redirec
         reports.push(JSON.parse(options.body));return {ok:true};
       }}),
     });
-    f.sandbox.runningVersion=async()=>({update_state:'current'});
+    f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
     assert.equal((await f.sandbox.poll()).status,'needs_review');
     const report=reports.find(r=>r.job_id===job.id);
     assert.ok(report.message.includes(expected),report.message);
@@ -604,7 +604,7 @@ test('failed retired-book Chrome inspection does not loop new close jobs through
       return {ok:true};
     }}),
   });
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
   const out=await f.sandbox.poll();
   assert.equal(out.status,'blocked');
   assert.match(out.message,/inspection failed: Cannot access contents/);
@@ -688,7 +688,7 @@ test('one poll drains queued deliveries serially without waiting for another ala
       if(url.endsWith('/device/poll')) {claims++;return {job:queued.shift()||null};}
       const body=JSON.parse(options.body);if(body.job_id)reports.push(body.job_id);return {ok:true};
     }})});
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
   f.sandbox.execute=async job=>{
     active++;maxActive=Math.max(maxActive,active);await Promise.resolve();
     executions.push(job.id);active--;return {status:'read',chat_url:CHAT};
@@ -710,7 +710,7 @@ test('queue drain stops at an unacknowledged report and retains reconciliation',
       if(url.endsWith('/device/report')&&JSON.parse(options.body).job_id)throw Error('report unavailable');
       return {ok:true,json:async()=>url.endsWith('/device/poll')?{job:{id:'drain-report',action:'read',chat_url:CHAT}}:{ok:true}};
     }});
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
   f.sandbox.execute=async()=>{claims++;return {status:'read',chat_url:CHAT};};
   assert.match((await f.sandbox.poll()).error,/report unavailable/);
   assert.equal(claims,1);
@@ -722,21 +722,26 @@ test('serial drain does not claim another job after commands are disabled',async
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
     fetch:async(url)=>({ok:true,json:async()=>url.endsWith('/device/poll')?
       {job:{id:'disable-'+(++claims),action:'read',chat_url:CHAT}}:{ok:true}})});
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  f.sandbox.runningVersion=async()=>({update_state:'current',runtime_integrity:'ok'});
   f.sandbox.execute=async()=>{f.state.config.enabled=false;return {status:'read',chat_url:CHAT};};
   assert.equal((await f.sandbox.poll()).job_id,'disable-1');
   assert.equal(claims,1);
   assert.equal((await f.sandbox.poll()).commands_disabled,true);
 });
 
-test('serial drain leaves remaining work queued when the loaded version changes',async()=>{
+test('serial drain keeps delivering through version-marker changes when runtime bytes stay intact',async()=>{
   let claims=0,versions=0;
+  const jobs=['version-1','version-2'];
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
-    fetch:async(url)=>({ok:true,json:async()=>url.endsWith('/device/poll')?
-      {job:{id:'version-'+(++claims),action:'read',chat_url:CHAT}}:{ok:true}})});
-  f.sandbox.runningVersion=async()=>({update_state:++versions===1?'current':'outdated'});
+    fetch:async(url)=>({ok:true,json:async()=>{
+      if(!url.endsWith('/device/poll'))return {ok:true};
+      const id=jobs.shift();
+      if(id)claims++;
+      return {job:id?{id,action:'read',chat_url:CHAT}:null};
+    }})});
+  f.sandbox.runningVersion=async()=>({update_state:++versions===1?'current':'outdated',runtime_integrity:'ok'});
   f.sandbox.execute=async()=>({status:'read',chat_url:CHAT});
-  assert.equal((await f.sandbox.poll()).job_id,'version-1');
-  assert.equal(claims,1);
+  assert.equal((await f.sandbox.poll()).job_id,'version-2');
+  assert.equal(claims,2,'a newer or older revision marker does not pause an intact poller');
   assert.equal(f.state.pendingReport,null);
 });

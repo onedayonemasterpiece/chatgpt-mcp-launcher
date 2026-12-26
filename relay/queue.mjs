@@ -463,22 +463,23 @@ export class FileQueue {
       status:this.deviceStatus(id),
     })).filter(item=>item.status.online&&item.status.commands_enabled===true&&
       item.status.heartbeat_current_session&&item.status.active_revision&&
-      item.status.installed_revision===item.status.active_revision&&item.status.runtime_integrity==='ok');
+      item.status.runtime_integrity==='ok');
     candidates.sort((a,b)=>a.pending-b.pending||
       (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
     return candidates[0]?.id||(Object.hasOwn(this.devices,'desktop')?'desktop':Object.keys(this.devices)[0]);
   }
+  #enqueueAutoStartWithinRun(args={}) {
+    const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
+    // Preserve idempotency across automatic routing: a replay must return the
+    // original device's receipt rather than being sent to the other profile.
+    const existing=requestId&&(
+      this.#state.jobs.find(job=>job.request_id===requestId)||
+      this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
+    const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
+    return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
+  }
   async enqueueAutoStart(args={}) {
-    return this.#run(()=>{
-      const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
-      // Preserve idempotency across automatic routing: a replay must return the
-      // original device's receipt rather than being sent to the other profile.
-      const existing=requestId&&(
-        this.#state.jobs.find(job=>job.request_id===requestId)||
-        this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
-      const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
-      return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
-    });
+    return this.#run(()=>this.#enqueueAutoStartWithinRun(args));
   }
   async #enqueue(args) {
       const action=args.action;
@@ -1055,8 +1056,8 @@ export class FileQueue {
         if(Number.isFinite(due)&&due>now)continue;
         const sequence=(lane.run_count||0)+1;
         try {
-          const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
-            device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
+          const job=await this.#enqueueAutoStartWithinRun({prompt:this.#goalPrompt(goal,lane),
+            request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
             goal_id:goal.goal_id,goal_lane_id:lane.id});
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
@@ -1095,7 +1096,8 @@ export class FileQueue {
           now-Date.parse(previous.created_at)<5*60_000||
           (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
         try {
-          await this.#enqueue({action:'close',chat_url:url,device_id:goal.device_id,
+          const owner=this.deviceForChat(url)||goal.device_id;
+          await this.#enqueue({action:'close',chat_url:url,device_id:owner,
             request_id:'goal-close-'+lane.id+'-'+chatIdFromUrl(url)+'-'+(previous?.id||goal.goal_id),
             goal_id:goal.goal_id,goal_lane_id:lane.id});
           changed=true;
