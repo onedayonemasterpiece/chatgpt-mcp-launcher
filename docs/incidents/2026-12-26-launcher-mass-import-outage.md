@@ -91,6 +91,22 @@ Required continuation for this symptom:
 3. Confirm a subsequent already-queued Mayak browser command completes with a new chat URL and original book_task_id/ingestion_id intact. Do not spawn a one-off chat outside the durable book_task chain.
 4. Keep RKB processing/wait tasks waiting until startup_status proves read_ready and source routing/checkpoint is restored. Only then verify actual new TEXT APPLIED pages. Keep the 22-stream target and all RKB intake limits intact.
 
+## Follow-up verification — 2026-12-26 14:xx Europe/Berlin: Mayak updater and bounded reconciliation
+
+- PR #159 was merged to main as 9be02b9de2763cf506c28a5fbf6bf6706f67f6f7. It bounds the New-chat home-tab probe to the newest positively safe tab and a 5-second timeout; unsafe/slow tabs are left untouched and a fresh tab is used. Windows acceptance CI succeeded. This is not yet active on the devices: latest desktop and Fregat heartbeats still reported active_revision=installed_revision=9ecc02edf295f948d5a34050091bf82450cf33d7, runtime_integrity=ok. Do not equate PR merge with installation. Check the scheduled per-user updater and confirm both revisions after it actually runs; no Relay restart is required for an extension-only change.
+- The exact read-only reconcile job f25f8861-e81e-4489-b9f2-4fc70c3d0d17 finished with status=read, reconcile_status=needs_review, reconcile_evidence=unconfirmed, result_chat_url=null, message “No unique verified marker in already-open ChatGPT conversations”. The original start de88afc5-0cc1-46ce-8cb4-dad4d04b6643 remains needs_review / execution=unknown. This is not proof that the prompt was not sent. Do not retry, continue, or hand off this start blindly.
+- Inspection of extension/background.js found the same long-tail hazard in unknown-URL reconciliation: it scanned every open ChatGPT conversation serially, each with a default 180-second read-only deadline. That can block the same Mayak poller while doing delivery verification.
+- A second hardening change is now prepared on branch chatgpt/bound-mayak-reconcile-scan-20261226: inspect at most the 12 most-recently-accessed existing ChatGPT conversations, use a 5-second per-tab read-only probe, and stop on the first unreadable/slow tab. Return delivery=sent only if the full bounded candidate set was inspected, no tab timed out, and exactly one exact per-job marker was found. If more than 12 tabs exist, a tab is unreadable, or markers are missing/ambiguous, result stays delivery=unknown; it never concludes unsent and never retries a prompt.
+- Regression tests: tests/background-tab-reuse.test.mjs 49/49 PASS; full npm test 265/265 PASS. These tests include over-limit tab inventory and a stalled tab probe. This second hardening change is not yet merged/deployed.
+- Latest live Relay health after PR #159: HTTP 200, queued=2, claimed=0, active_books=22 (desktop=11, fregat=11), productive_books=0 in the 8-minute counter. Latest device reports still show both profiles on the older extension SHA. RKB writer startup remains pending/target_warming with read_ready=false; no new TEXT APPLIED is claimed from those queue counts.
+
+Required continuation:
+1. Finish PR/CI for the bounded unknown-URL reconciliation scan; merge only after full and Windows tests pass.
+2. Confirm per-user updater installation on desktop and Fregat (active==installed==the new main revision, runtime_integrity=ok). If the scheduled updater does not execute, use only a supported owner-facing update path; do not overwrite extension files or reload a worker blindly.
+3. Reconcile de88afc5 again only through the durable read-only reconcile path after the updated extension is active. If there is no unique exact marker, keep execution unknown and leave the original start untouched; do not create a replacement.
+4. Wait for RKB startup_status read_ready=true and restore of source routing/checkpoint before interpreting queued starts as productive. Confirm actual new TEXT APPLIED per ingestion.
+5. Keep incident open until Маяк completes a durable queued book action, both profiles can independently dispatch, the 22 productive-stream target is met where 22 books are runnable, and every healthy ingestion reaches RKB finalized/done.
+
 ## Acceptance criteria
 
 - Relay queue drains to the number of runnable, admitted tasks; both online profiles can claim work concurrently, one browser command at a time per profile.
