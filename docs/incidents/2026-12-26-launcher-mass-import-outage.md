@@ -67,6 +67,30 @@ RKB Activity Reader remains configured and responding. However, the separate Kag
 8. Preserve RKB's 32-unsettled-intake/8-MiB control limits. Do not register duplicates, finalize incomplete books, mark healthy imports failed, discard accepted receipts or weaken owner/source permissions.
 9. Keep this incident open until 22 unique streams are productive where 22 books are runnable, admitted and healthy; every healthy registered book remains tracked to RKB finalized/done; Kaggle READY wake/resume is proven; and no accepted page/receipt is lost or replayed. When fewer than 22 are runnable, record exact blockers and do not invent concurrency.
 
+## 2026-12-26 13:52 Europe/Berlin — asymmetric recovery after the later network outage
+
+A second user-visible symptom occurred after an approximately eight-hour server/network interruption: the owner saw newly running book windows on Фрегат but none on Маяк.
+
+Live facts:
+- Relay remained healthy on 127.0.0.1:8177. At the latest sample health was HTTP 200, queued=12, claimed=1, active_books=22 (desktop=11, fregat=11), productive_books=0 in the 8-minute counter.
+- Both Chrome profiles continued to heartbeat and passed command eligibility. Маяк desktop last_seen=2026-12-26T12:04:47.002Z; Фрегат last_seen=2026-12-26T12:05:04.427Z. Both commands_enabled=true and runtime_integrity=ok. Thus Маяк was not offline and did not lose its 11 admitted slots.
+- One Mayak book start, job de88afc5-0cc1-46ce-8cb4-dad4d04b6643, was claimed at 2026-12-26T11:47:27.856Z for existing ingestion ce12c452-c692-4977-a295-f7482f112525 (“Statistisch-topographisches Adreß- & Handbuch vom Reg.-Bez. Königsberg”). It had no chat_id/chat_url and execution=not_started. After 15 minutes Relay marked it needs_review with execution=unknown and message “the prompt may or may not have been sent”. **Do not retry or create a duplicate start until reconciled.**
+- A read-only reconciliation was queued on Маяк: job f25f8861-e81e-4489-b9f2-4fc70c3d0d17, request_id mayak-resume-reconcile-de88afc5-1226, reconcile_of=de88afc5-0cc1-46ce-8cb4-dad4d04b6643. At the latest check it was queued, not yet executed. Poll this exact reconciliation job and inspect the original job; it never sends a prompt.
+- RKB book_ingest status for ce12c452-c692-4977-a295-f7482f112525 returned processing, message “Target warming; resume book_ingest(status)”, next_action=wait; no cursor or page was changed.
+- Kaggle startup ref rkb:startup:v1:b62a2e90-f9c5-4dd0-abcc-30487e38e5c2 was still pending/target_warming; notebook starting, provider_version=481, connection_generation=1, read_ready=false, reason notebook_not_ready, ETA 840 seconds at the last read. A Channel/heartbeat alone is not writer readiness. RKB API had earlier restarted repeatedly during OOM pressure; do not casually restart RKB API/controller or infer dataset Saved from health 200.
+
+New Launcher hypothesis, based on the code path and the stalled Mayak claim (causality not yet fully proven from browser-tab telemetry):
+- extension/background.js previously scanned every open https://chatgpt.com/ New-chat tab sequentially in openChatTab() and ran a read-only probe on each. runDriver() gave read-only probes a 180-second ceiling. Multiple stale/unreadable Home tabs after a network interruption could therefore monopolize the profile's only serial browser executor for several minutes while heartbeat continued.
+- A bounded fix is prepared in this branch: probe only the newest Home tab, with a five-second timeout; reuse it only when the probe positively confirms empty composer and not answering. Otherwise preserve it untouched and open a separate fresh tab. This does not close, focus, overwrite or send into existing user tabs. Default 180-second read/reconcile and 900-second send deadlines are unchanged.
+- Regression tests specifically cover a stalled New-chat probe, the five-second fallback and exactly one send to the new tab. tests/background-tab-reuse.test.mjs: 47/47 PASS; full npm test: 263/263 PASS. The patch is not yet merged/deployed at the time of this note.
+- The existing Windows per-user updater checks the upstream main revision every 15 minutes. After merge, verify that Маяк actually installs the new revision (active==installed, runtime_integrity=ok) and has a fresh heartbeat; do not assume scheduled update completion from CI or file publication alone. Do not restart Relay or RKB for this extension-only fix.
+
+Required continuation for this symptom:
+1. Poll reconciliation job f25f8861-e81e-4489-b9f2-4fc70c3d0d17 and inspect original de88afc5-0cc1-46ce-8cb4-dad4d04b6643. If exact user-message marker is visible, record delivery on the original job; if absent/unreadable, keep uncertainty and do not resend unless the original is authoritatively proven unsent.
+2. Finish PR/CI for the bounded home-tab probe; merge only after checks pass. Confirm the 15-minute updater actually updates Маяк and the runtime revision matches.
+3. Confirm a subsequent already-queued Mayak browser command completes with a new chat URL and original book_task_id/ingestion_id intact. Do not spawn a one-off chat outside the durable book_task chain.
+4. Keep RKB processing/wait tasks waiting until startup_status proves read_ready and source routing/checkpoint is restored. Only then verify actual new TEXT APPLIED pages. Keep the 22-stream target and all RKB intake limits intact.
+
 ## Acceptance criteria
 
 - Relay queue drains to the number of runnable, admitted tasks; both online profiles can claim work concurrently, one browser command at a time per profile.

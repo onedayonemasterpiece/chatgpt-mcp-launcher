@@ -179,12 +179,18 @@ async function openChatTab(job,{fresh=false}={}) {
     let match=null;
     if(job.action==='start') {
       const homes=candidates.filter(t=>Number.isInteger(t.id) && isNewChatTab(t.url) && t.status==='complete');
-      for(const candidate of homes.slice().reverse()) {
+      // Probe at most the newest home tab. After a network outage, old
+      // "New chat" tabs can be slow or unreadable; serial full-length probes
+      // can monopolize this profile's only poller for several minutes. One
+      // bounded read-only check is enough: if the newest home tab is not
+      // positively empty and idle, preserve it and open a separate fresh tab.
+      const candidate=homes.at(-1);
+      if(candidate) {
         try {
-          const probe=(await runDriver(driverScript(),candidate,{action:'probe'}))?.result;
-          if(!probe || typeof probe.draft!=='boolean' || typeof probe.answering!=='boolean') continue;
-          if(!probe.draft && !probe.answering) {match=candidate;break;}
-        } catch { /* Leave uninspectable home tabs untouched. */ }
+          const probe=(await runDriver(driverScript(),candidate,{action:'probe'},{timeoutMs:5000}))?.result;
+          if(probe && typeof probe.draft==='boolean' && typeof probe.answering==='boolean' &&
+              !probe.draft && !probe.answering) match=candidate;
+        } catch { /* A slow/unreadable home tab stays untouched; start in a fresh tab. */ }
       }
       // If no home is positively empty and idle, fall through to a fresh tab.
     } else {
@@ -224,7 +230,7 @@ function conversationContext(expected) {
   return {kind,shown,ready:document.readyState,roles:document.querySelectorAll(selector).length,
     shadows:roots.length-1,shadowRoles:roots.slice(1).reduce((n,r)=>n+r.querySelectorAll(selector).length,0)};
 }
-async function runDriver(script,tab,payload) {
+async function runDriver(script,tab,payload,{timeoutMs}={}) {
   const sending=['start','continue'].includes(payload.action);
   // Reuse the relay's 15-minute claim lifetime; a late script cannot send expired work.
   if(sending)payload={...payload,claimed_at:payload.claimed_at||new Date().toISOString()};
@@ -304,13 +310,14 @@ async function runDriver(script,tab,payload) {
   };
   if(!sending&&!['read','reconcile','probe','book_stop'].includes(payload.action)) return invoke();
   // Composer (90s) + history (60s) + settling (1s), with Chrome API headroom.
+  const deadlineMs=Number.isFinite(timeoutMs)?Math.max(1000,Math.floor(timeoutMs)):(sending?900000:180000);
   let timer;
   try {
     return await Promise.race([invoke(),new Promise((_,reject)=>{
       timer=setTimeout(()=>reject(new Error(sending ?
         'Browser send timed out; delivery remains unconfirmed; do not resend' : payload.action==='book_stop' ?
         'Book Stop observation timed out; outcome unconfirmed' :
-        `Read-only browser inspection timed out; no prompt submitted; waiting for ${waiting}`)),sending?900000:180000);
+        `Read-only browser inspection timed out; no prompt submitted; waiting for ${waiting}`)),deadlineMs);
     })]);
   } finally {clearTimeout(timer);}
 }
