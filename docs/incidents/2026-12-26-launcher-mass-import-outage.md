@@ -107,6 +107,25 @@ Required continuation:
 4. Wait for RKB startup_status read_ready=true and restore of source routing/checkpoint before interpreting queued starts as productive. Confirm actual new TEXT APPLIED per ingestion.
 5. Keep incident open until Маяк completes a durable queued book action, both profiles can independently dispatch, the 22 productive-stream target is met where 22 books are runnable, and every healthy ingestion reaches RKB finalized/done.
 
+## Follow-up — updater stopped checking after the network outage (2026-12-26)
+
+Observed state:
+- Both desktop/Маяк and fregat/Фрегат sent fresh heartbeats on 2026-12-26 around 12:19 UTC, remained online, commands_enabled=true and runtime_integrity=ok.
+- Despite those fresh heartbeats, both reported updater_state=current with updater_checked_at exactly 2026-12-25T15:21:19.127Z and updater_trigger=scheduled. Active and installed extension revision on both remained 9ecc02edf295f948d5a34050091bf82450cf33d7, while main already contained PR #159 (9be02b9...) and PR #160 (ba8348e...).
+- This proves the per-user updater did not report a completed scheduled check after that timestamp. The actual Windows Task Scheduler task state is not readable through current connectors; do not claim the task was disabled/deleted. The stale receipt is the authoritative observed symptom.
+
+Code diagnosis and narrow fix:
+- Existing install.ps1::Install-Schedule registered one time trigger with a 15-minute repetition interval, but omitted Task Scheduler's StartWhenAvailable setting and an AtLogOn trigger.
+- Add StartWhenAvailable so a missed time-based run can be picked up after its scheduled time, and add an AtLogOn trigger scoped to the installing interactive Windows user. Retain the existing 15-minute recurring trigger and battery settings. Do not add a new retry loop, state field, service, or updater channel.
+- Windows acceptance test now inspects the actual registered Scheduled Task object and asserts: StartWhenAvailable=true, exactly one MSFT_TaskTimeTrigger repeating PT15M, exactly one MSFT_TaskLogonTrigger for the current user, and the existing battery behavior.
+- Relevant Microsoft documentation: TaskSettings.StartWhenAvailable means Task Scheduler may start a task after its scheduled time has passed; New-ScheduledTaskTrigger -AtLogOn with -User scopes the logon trigger to a specific user.
+
+Important live limitation:
+- Neither Mayak nor Fregat can be remotely commanded through the available tools to invoke the owner's local Windows scheduled task or click its popup. Do not use another browser/device as a substitute and do not overwrite extension files or reload service workers directly.
+- After this updater PR merges, the owner must invoke the existing Launcher popup action “Check for updates” once in Маяк and Фрегат. Verify updater_checked_at advances to the current date and active_revision==installed_revision==the merged main revision.
+- The updater script is itself replaced by the first check. The new updater checks Schedule-IsCurrent during normal execution and re-registers the task if its configuration is old/missing. The first legacy scheduled invocation can therefore migrate the task for subsequent runs; no second manual check is intended unless telemetry proves the migration did not happen.
+- No import job, ingestion ID or cursor has been changed by this scheduler patch. The previous Mayak start de88afc5 remains needs_review/execution=unknown and must not be resent blindly. Kaggle startup was still target_warming/read_ready=false at the last observation, so productive TEXT is not yet demonstrated.
+
 ## Acceptance criteria
 
 - Relay queue drains to the number of runnable, admitted tasks; both online profiles can claim work concurrently, one browser command at a time per profile.
