@@ -1057,7 +1057,7 @@ export class FileQueue {
         try {
           const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
             device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
-            goal_id:goal.goal_id,goal_lane_id:lane.id,[SHARED_DISPATCH]:true});
+            goal_id:goal.goal_id,goal_lane_id:lane.id});
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
           lane.last_started_at=iso(now);
@@ -1743,8 +1743,8 @@ export class FileQueue {
       ];
       for(const candidate of queued) {
         const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;
-        const shared=goalStart||(candidate.shared_dispatch===true&&
-          (candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue'));
+        const shared=!goalStart&&candidate.shared_dispatch===true&&
+          (candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue');
         if(candidate.device_id!==deviceId&&!shared)continue;
         if(candidate.book_task_id&&['start','continue'].includes(candidate.action)&&
           this.#bookPaused(candidate.book_task_id,now))continue;
@@ -1773,8 +1773,12 @@ export class FileQueue {
       if(changed)await this.#save();
       if(!job)return null;
       const goalStart=job.action==='start'&&!!job.goal_id&&!!job.goal_lane_id;
-      if(job.shared_dispatch||goalStart) {
-        // The first ready poller to claim an independent start owns its new chat.
+      if(goalStart) {
+        // Goal starts keep their configured, authenticated profile; only queue priority changes.
+        // Strip a legacy shared marker so an already queued window cannot drift to another device.
+        delete job.shared_dispatch;
+      } else if(job.shared_dispatch) {
+        // The first ready poller to claim an independent non-goal start owns its new chat.
         // Follow-ups remain pinned to this actual device after the claim.
         job.device_id=deviceId;
         delete job.shared_dispatch;
