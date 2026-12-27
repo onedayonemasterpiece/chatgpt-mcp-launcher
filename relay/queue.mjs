@@ -1057,7 +1057,7 @@ export class FileQueue {
         try {
           const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
             device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
-            goal_id:goal.goal_id,goal_lane_id:lane.id});
+            goal_id:goal.goal_id,goal_lane_id:lane.id,[SHARED_DISPATCH]:true});
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
           lane.last_started_at=iso(now);
@@ -1095,7 +1095,8 @@ export class FileQueue {
           now-Date.parse(previous.created_at)<5*60_000||
           (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
         try {
-          await this.#enqueue({action:'close',chat_url:url,device_id:goal.device_id,
+          const owner=this.deviceForChat(url)||goal.device_id;
+          await this.#enqueue({action:'close',chat_url:url,device_id:owner,
             request_id:'goal-close-'+lane.id+'-'+chatIdFromUrl(url)+'-'+(previous?.id||goal.goal_id),
             goal_id:goal.goal_id,goal_lane_id:lane.id});
           changed=true;
@@ -1730,9 +1731,20 @@ export class FileQueue {
       // extension workers ask Relay for work at the same time.
       if(this.#state.jobs.some(job=>job.device_id===deviceId&&job.status==='claimed'))return null;
       let job=null;
-      for(const candidate of this.#state.jobs) {
-        if(candidate.status!=='queued')continue;
-        const shared=candidate.shared_dispatch===true&&(candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue');
+      // A persistent goal is independent of the older book-start backlog.
+      // Put its due windows first; preserve FIFO order within each group.
+      const queued=[
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+          candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id),
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+          candidate.action!=='book_stop'&&
+          !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id)),
+      ];
+      for(const candidate of queued) {
+        const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;
+        const shared=goalStart||(candidate.shared_dispatch===true&&
+          (candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue'));
         if(candidate.device_id!==deviceId&&!shared)continue;
         if(candidate.book_task_id&&['start','continue'].includes(candidate.action)&&
           this.#bookPaused(candidate.book_task_id,now))continue;
@@ -1760,7 +1772,8 @@ export class FileQueue {
       }
       if(changed)await this.#save();
       if(!job)return null;
-      if(job.shared_dispatch) {
+      const goalStart=job.action==='start'&&!!job.goal_id&&!!job.goal_lane_id;
+      if(job.shared_dispatch||goalStart) {
         // The first ready poller to claim an independent start owns its new chat.
         // Follow-ups remain pinned to this actual device after the claim.
         job.device_id=deviceId;
