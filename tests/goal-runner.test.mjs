@@ -138,7 +138,7 @@ test('persistent goal cadence is serviced while an RKB activity read is still pe
   assert.equal(second.status,'claimed');
 });
 
-test('persistent goal starts bypass queued RKB books and close predecessors on their actual profile',async t=>{
+test('persistent goal starts stay on Mayak and outrank its ordinary queue without taking shared book work',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'launcher-goal-book-independent-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   let now=Date.parse('2026-01-01T00:00:00.000Z');
@@ -151,34 +151,43 @@ test('persistent goal starts bypass queued RKB books and close predecessors on t
   await queue.initialize();
 
   const queuedBook=await queue.enqueue({
-    action:'start',prompt:'Continue the queued RKB book import.',device_id:'fregat',
+    action:'start',prompt:'Continue the queued RKB book import.',device_id:'desktop',
     request_id:'book-before-goal',
     slack_thread_url:'https://app.slack.com/archives/C0C8RT9JB2P/p1798199123337329',
     book:{books:[{ingestion_id:'11111111-2222-4333-8444-555555555555',title:'Queued book'}]},
+  });
+  const olderMayakJob=await queue.enqueue({
+    action:'start',prompt:'Older ordinary Mayak task.',device_id:'desktop',
+    request_id:'ordinary-before-goal',
   });
   const goal=await queue.goalSet({
     goal_id:'rkb-comments',goal_prompt:GOAL_PROMPT,interval_minutes:12,
     device_id:'desktop',lanes:[{id:'comments'}],
   });
 
-  // Simulate a still-queued persistent goal created by the old backend:
-  // it has goal identity but no shared_dispatch marker.
+  // Model a legacy queued goal created during the shared-dispatch release.
+  // The goal must remain pinned, while the independent book can go to Fregat.
   const persisted=JSON.parse(await readFile(file,'utf8'));
-  delete persisted.jobs.find(job=>job.id===goal.lanes[0].last_job_id).shared_dispatch;
+  persisted.jobs.find(job=>job.id===goal.lanes[0].last_job_id).shared_dispatch=true;
   await writeFile(file,JSON.stringify(persisted));
   const resumed=new FileQueue(file,devices,{now:()=>now});
   await resumed.initialize();
 
-  const first=await resumed.claim('fregat');
-  assert.equal(first.id,goal.lanes[0].last_job_id,
-    'a goal start is prioritized over an older queued book waiter');
-  assert.equal(first.device_id,'fregat',
-    'a healthy alternate profile can claim a goal configured for desktop');
-  await resumed.report('fregat',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
-
   const book=await resumed.claim('fregat');
-  assert.equal(book.id,queuedBook.job_id,'the older book waiter remains queued and drains next');
-  await resumed.report('fregat',{job_id:book.id,status:'sent',chat_url:CHAT_OLD});
+  assert.equal(book.id,queuedBook.job_id,'Fregat may continue to drain the independent shared book queue');
+  await resumed.report('fregat',{job_id:book.id,status:'blocked',message:'fixture only; no browser send'});
+  assert.equal(await resumed.claim('fregat'),null,
+    'Fregat must not claim the goal or any other Mayak-pinned work');
+
+  const first=await resumed.claim('desktop');
+  assert.equal(first.id,goal.lanes[0].last_job_id,
+    'Mayak gets the goal window before its older ordinary queued task');
+  assert.equal(first.device_id,'desktop');
+  await resumed.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+
+  const ordinary=await resumed.claim('desktop');
+  assert.equal(ordinary.id,olderMayakJob.job_id,'older Mayak work remains queued behind the goal');
+  await resumed.report('desktop',{job_id:ordinary.id,status:'sent',chat_url:CHAT_OLD});
 
   now+=12*60_000;
   const nextGoal=await resumed.goalSet({
@@ -191,11 +200,11 @@ test('persistent goal starts bypass queued RKB books and close predecessors on t
   await resumed.report('desktop',{job_id:second.id,status:'sent',chat_url:CHAT_TWO});
   await resumed.tick();
 
-  const close=await resumed.claim('fregat');
+  const close=await resumed.claim('desktop');
   assert.equal(close.action,'close');
   assert.equal(close.chat_url,CHAT_ONE,
-    'the predecessor closes on the profile that actually owns the conversation');
-  await resumed.report('fregat',{job_id:close.id,status:'closed',chat_url:CHAT_ONE});
+    'the predecessor created on Mayak is closed on that same profile');
+  await resumed.report('desktop',{job_id:close.id,status:'closed',chat_url:CHAT_ONE});
 });
 
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{
