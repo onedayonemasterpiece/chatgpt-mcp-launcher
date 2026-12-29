@@ -279,37 +279,65 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
     await queue.tickGoals();
     if(bookTicking)return;
     bookTicking=true;
+    const cycleStarted=Date.now();
+    let pollTiming=null,queueTickMs=0,closeRetiredMs=0,noticesSent=0,noticeErrors=0;
     try {
       const pollBooks=bookActivityReader&&Date.now()-bookPolledAt>=60_000;
       if(pollBooks) {
         bookPolledAt=Date.now();
+        const pollStarted=Date.now();
+        let inventoryMs=0,discoveryMs=0,bookActivityMs=0,bookChecks=0,errors=0,queuedBooks=0;
+        const activityStates={};
+        const inventoryStarted=Date.now();
         try {
           const inventory=await bookActivityReader();
+          inventoryMs=Date.now()-inventoryStarted;
+          const discoveryStarted=Date.now();
           const discovered=await queue.discoverBooks(inventory);
-          if(discovered.queued)console.log(JSON.stringify({
-            event:'rkb_books_discovered',queued:discovered.queued
-          }));
+          discoveryMs=Date.now()-discoveryStarted;
+          queuedBooks=discovered.queued||0;
         } catch(err) {
-          // Discovery failure must not stop known book tasks from progressing.
+          inventoryMs=Date.now()-inventoryStarted;
+          errors++;
           console.error('RKB book discovery',err?.message);
         }
         for(const book of queue.activityBooks()) {
+          const checkStarted=Date.now();
+          bookChecks++;
           try {
             const result=await bookActivityReader(book.ingestion_id);
             await queue.bookActivity({book_task_id:book.book_task_id,...result});
+            const state=result?.state||'unknown';
+            activityStates[state]=(activityStates[state]||0)+1;
           } catch(err) {
             await queue.bookActivity({book_task_id:book.book_task_id,state:'unavailable'});
+            activityStates.unavailable=(activityStates.unavailable||0)+1;
+            errors++;
             console.error('RKB activity',err?.message);
-          }
+          } finally {bookActivityMs+=Date.now()-checkStarted;}
         }
+        pollTiming={poll_ms:Date.now()-pollStarted,inventory_ms:inventoryMs,discovery_ms:discoveryMs,
+          book_checks:bookChecks,book_activity_ms:bookActivityMs,activity_states:activityStates,
+          queued_books:queuedBooks,errors};
       }
+      const queueTickStarted=Date.now();
       await queue.tick();
-      if(pollBooks)await queue.closeRetiredBookChats();
-      if(bookNotifier)for(const notice of queue.pendingBookNotices()) {
-        try {await bookNotifier(notice);await queue.bookNoticeSent(notice.book_task_id,notice.notice_id);}
-        catch(err) {console.error('book Slack notice',err?.message);}
+      queueTickMs=Date.now()-queueTickStarted;
+      if(pollBooks) {
+        const closeStarted=Date.now();
+        await queue.closeRetiredBookChats();
+        closeRetiredMs=Date.now()-closeStarted;
       }
-    } finally {bookTicking=false;}
+      if(bookNotifier)for(const notice of queue.pendingBookNotices()) {
+        try {await bookNotifier(notice);await queue.bookNoticeSent(notice.book_task_id,notice.notice_id);noticesSent++;}
+        catch(err) {noticeErrors++;console.error('book Slack notice',err?.message);}
+      }
+    } finally {
+      if(pollTiming)console.log(JSON.stringify({event:'rkb_relay_cycle',...pollTiming,
+        queue_tick_ms:queueTickMs,close_retired_ms:closeRetiredMs,
+        notices_sent:noticesSent,notice_errors:noticeErrors,total_ms:Date.now()-cycleStarted}));
+      bookTicking=false;
+    }
   }
   // Background work: deliver due events, and check silence/coordination.
   let delivering=false;
@@ -324,6 +352,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
   ];
   for(const t of timers) t.unref?.();
   const server = http.createServer(async (req,res) => {
+    const requestStartedAt=Date.now();
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       if (url.pathname === '/health' && req.method === 'GET') {
@@ -342,7 +371,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
         // One line per MCP request: method, protocol, outcome. Never URLs, secrets or arguments.
         const logged=()=>{
           const e=out?.error, r=out?.result;
-          console.log(JSON.stringify({event:'mcp_request',method:data.method,
+          console.log(JSON.stringify({event:'mcp_request',duration_ms:Date.now()-requestStartedAt,method:data.method,
             tool:data.method==='tools/call'?String(data.params?.name||'').slice(0,60):undefined,
             event_name:data.method.startsWith('events/')?String(data.params?.name||'').slice(0,80):undefined,
             protocol:requested===undefined?'legacy':String(requested).slice(0,20),
