@@ -8,10 +8,22 @@ const VALID_SHA=/^[a-f0-9]{40}$/;
 const VALID_SHA256=/^[a-f0-9]{64}$/;
 const ALARM = 'chatgpt-mcp-launcher-poll';
 const REVISION_ALARM = 'chatgpt-mcp-launcher-revision';
+const SCHEDULED_ALARM = 'chatgpt-mcp-launcher-scheduled';
+const LOCAL_QUEUE_LIMIT=64;
+const LOCAL_REPORT_LIMIT=255;
+const LOCAL_KNOWN_JOB_LIMIT=320;
+const LOCAL_RETENTION_MS=3*24*60*60_000;
+const HOUSEKEEPING_AGE_MS=24*60*60_000;
 let polling = false;
+let reportFlushPromise=null;
+let heartbeatPromise=null;
+let pendingReportsWrite=Promise.resolve();
+let housekeepingRunning=false;
 const api = {get: keys=>chrome.storage.local.get(keys),set: value=>chrome.storage.local.set(value),
   remove:keys=>chrome.storage.local.remove(keys)};
 const TELEMETRY_PREFIX='launcherTelemetryEvent:';
+const LOCAL_TASK_QUEUE_KEY='launcherTaskQueue';
+const PENDING_REPORTS_KEY='pendingReports';
 const TELEMETRY_SEQUENCE_KEY='launcherTelemetrySequence';
 const TELEMETRY_ACK_KEY='launcherTelemetryAcknowledged';
 const TELEMETRY_DROPPED_KEY='launcherTelemetryDropped';
@@ -23,7 +35,8 @@ const TELEMETRY_FIELDS=new Set(['job_id','action','stage','phase','reason','outc
   'tab_count','chatgpt_tab_count','loading_tab_count','active_tab_count','chat_home_count',
   'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
   'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
-  'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing']);
+  'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing',
+  'scheduled_delay_ms','local_queue_depth','report_queue_depth']);
 let telemetryWrite=Promise.resolve();
 let telemetryStorageFailures=0;
 let telemetrySequence=0;
@@ -87,15 +100,16 @@ function recordTelemetry(name,fields={}) {
 async function traceStage(stage,job,operation) {
   const fields={job_id:job?.id,action:job?.action,stage};
   const started=Date.now();
-  await recordTelemetry('stage_start',fields);
+  const silent=job?.local_housekeeping===true;
+  if(!silent)void recordTelemetry('stage_start',fields);
   try {
     const result=await operation();
-    await recordTelemetry('stage_end',{...fields,duration_ms:Date.now()-started});
+    if(!silent)void recordTelemetry('stage_end',{...fields,duration_ms:Date.now()-started});
     return result;
   } catch(err) {
     const waiting=String(err?.message||'').match(/waiting for (selected context driver injection|main driver injection|selected context driver result|main driver result|context inspection \(main returned no message roles\)|tab error diagnostics)/i)?.[1];
     const reason=waiting?.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
-    await recordTelemetry('stage_error',{...fields,duration_ms:Date.now()-started,error_name:err?.name||'Error',reason});
+    if(!silent)void recordTelemetry('stage_error',{...fields,duration_ms:Date.now()-started,error_name:err?.name||'Error',reason});
     throw err;
   }
 }
@@ -296,9 +310,9 @@ async function setAlarm() {
 async function relayFetch(config,method,path,body,traceHeaders={}) {
   const controller = new AbortController();
   const started=Date.now();
-  const stage=path==='/device/poll'?'device_poll':
+  const stage=path.startsWith('/device/poll')?'device_poll':
     path==='/device/report'?'device_report':'relay_other';
-  await recordTelemetry('http_request_start',{stage,action:method,api:'fetch'});
+  void recordTelemetry('http_request_start',{stage,action:method,api:'fetch'});
   const timeout=setTimeout(()=>controller.abort(),12000);
   try {
     const revision=VALID_SHA.test(BOOT_BUILD?.revision||'') ? BOOT_BUILD.revision : 'unknown';
@@ -310,12 +324,12 @@ async function relayFetch(config,method,path,body,traceHeaders={}) {
       ...(body ? {body:JSON.stringify(body)} : {}),
     });
     const data=await response.json();
-    await recordTelemetry('http_request_end',{stage,action:method,api:'fetch',http_status:response.status,
+    void recordTelemetry('http_request_end',{stage,action:method,api:'fetch',http_status:response.status,
       duration_ms:Date.now()-started,outcome:response.ok?'ok':'http_error'});
     if(!response.ok) throw new Error(`Relay HTTP ${response.status}: ${data.error||'unknown'}`);
     return data;
   } catch(err) {
-    await recordTelemetry('http_request_error',{stage,action:method,api:'fetch',
+    void recordTelemetry('http_request_error',{stage,action:method,api:'fetch',
       duration_ms:Date.now()-started,error_name:err?.name||'Error'});
     throw err;
   } finally {clearTimeout(timeout);}
@@ -640,11 +654,10 @@ async function refreshPluginTools(job) {
 }
 async function execute(job) {
   if(job.action==='refresh_tools') return refreshPluginTools(job);
-  if(!['start','continue','open','read','close','reconcile','book_stop'].includes(job.action))throw Error('Unsupported browser action');
-  const prompt=['open','read','close','reconcile','book_stop'].includes(job.action)?null:preparePrompt(job);
+  if(!['start','continue','open','read','reconcile','book_stop'].includes(job.action))throw Error('Unsupported browser action');
+  const prompt=['open','read','reconcile','book_stop'].includes(job.action)?null:preparePrompt(job);
   if(job.action!=='start' && !(job.action==='reconcile'&&!job.chat_url) &&
     !validChatUrl(job.chat_url))throw Error('Invalid ChatGPT conversation URL');
-  if(job.action==='close') return closeChat(job,driverScript());
   if(job.action==='book_stop') {
     const tabs=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/*'})))
       .filter(t=>Number.isInteger(t.id)&&sameConversationUrl(t.url,job.chat_url));
@@ -761,20 +774,59 @@ async function execute(job) {
   }
   return out;
 }
+async function updatePendingReports(mutator,extra={}) {
+  const operation=pendingReportsWrite.then(async()=>{
+    const saved=await api.get(PENDING_REPORTS_KEY);
+    const now=Date.now();
+    const reports=(Array.isArray(saved[PENDING_REPORTS_KEY])?saved[PENDING_REPORTS_KEY]:[])
+      .filter(item=>{
+        const queuedAt=Date.parse(item.queued_at||item.at||'');
+        return !Number.isFinite(queuedAt)||now-queuedAt<=LOCAL_RETENTION_MS;
+      });
+    const updated=mutator(reports)||reports;
+    await api.set({[PENDING_REPORTS_KEY]:updated.slice(-LOCAL_REPORT_LIMIT),...extra});
+    return updated;
+  });
+  // Serialize only the short local read/modify/write. Never hold this lock
+  // across network delivery, so execution and report transport remain decoupled.
+  pendingReportsWrite=operation.catch(()=>{});
+  return operation;
+}
 async function flushPending(config) {
-  const {pendingReport}=await api.get('pendingReport');
-  if(!pendingReport) return;
-  const {job_id,status,chat_url,message,reply_text,reply_generating,last_user_text,page_state,dom_probe,delivery_evidence,evidence_kind,execution_evidence}=pendingReport;
-  try {await relayFetch(config,'POST','/device/report',{job_id,status,chat_url,message,reply_text,reply_generating,last_user_text,page_state,dom_probe,delivery_evidence,evidence_kind,execution_evidence});}
-  catch(err) {
-    // A report the relay refuses outright would be resent forever and block
-    // heartbeats and every later job. Network errors and 401 stay pending.
-    if(!/^Relay HTTP 400:/.test(err.message)) throw err;
-    await api.set({pendingReport:null,lastResult:{job_id,status,chat_url,message,
-      rejected:String(err.message).slice(0,200),at:new Date().toISOString()}});
-    return;
-  }
-  await api.set({pendingReport:null,lastResult:{job_id,status,chat_url,message,at:new Date().toISOString()}});
+  if(reportFlushPromise)return reportFlushPromise;
+  reportFlushPromise=(async()=>{
+    for(;;) {
+      await pendingReportsWrite;
+      const saved=await api.get(PENDING_REPORTS_KEY);
+      const reports=Array.isArray(saved[PENDING_REPORTS_KEY])?saved[PENDING_REPORTS_KEY]:[];
+      if(!reports.length)return;
+      const report=reports[0];
+      const {job_id,status,chat_url,message,reply_text,reply_generating,last_user_text,page_state,
+        dom_probe,delivery_evidence,evidence_kind,execution_evidence}=report;
+      let rejected=null;
+      try {
+        await relayFetch(config,'POST','/device/report',{job_id,status,chat_url,message,reply_text,
+          reply_generating,last_user_text,page_state,dom_probe,delivery_evidence,evidence_kind,execution_evidence});
+      } catch(err) {
+        if(!/^Relay HTTP 400:/.test(err.message))throw err;
+        rejected=String(err.message).slice(0,200);
+      }
+      await updatePendingReports(current=>{
+        const index=current.findIndex(item=>item.job_id===report.job_id&&item.status===report.status);
+        if(index>=0)current.splice(index,1);
+        return current;
+      },{lastResult:{job_id,status,chat_url,message,
+        ...(rejected?{rejected}:{}),at:new Date().toISOString()}});
+    }
+  })();
+  try {return await reportFlushPromise;}
+  finally {reportFlushPromise=null;}
+}
+function flushPendingAsync(config) {
+  if(!config?.token||!config?.url)return;
+  void flushPending(config).catch(err=>{
+    void recordTelemetry('report_delivery_error',{error_name:err?.name||'Error'});
+  });
 }
 async function sendHeartbeat(config) {
   const version=await runningVersion();
@@ -803,97 +855,257 @@ async function sendHeartbeat(config) {
     lastError:null});
   return version;
 }
+function sendHeartbeatAsync(config,pollId) {
+  if(!config?.token||!config?.url)return null;
+  if(heartbeatPromise)return heartbeatPromise;
+  const pending=sendHeartbeat(config).catch(err=>{
+    void recordTelemetry('heartbeat_background_error',{poll_id:pollId,error_name:err?.name||'Error'});
+  }).finally(()=>{if(heartbeatPromise===pending)heartbeatPromise=null;});
+  heartbeatPromise=pending;
+  return pending;
+}
+function jobScheduleAt(job) {
+  const at=Date.parse(job?.scheduled_at||'');
+  return Number.isFinite(at)?at:null;
+}
+async function armNextScheduledTask() {
+  const saved=await api.get(LOCAL_TASK_QUEUE_KEY);
+  const queue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+  const now=Date.now();
+  const next=queue.map(jobScheduleAt).filter(at=>at!==null&&at>now).sort((a,b)=>a-b)[0];
+  if(next!==undefined)await chrome.alarms.create(SCHEDULED_ALARM,{when:Math.max(now+1,next)});
+  else await chrome.alarms.clear(SCHEDULED_ALARM);
+  return next??null;
+}
+function nextLocalTaskIndex(queue,now) {
+  let dueIndex=-1,dueAt=Infinity,immediateIndex=-1;
+  for(let i=0;i<queue.length;i++) {
+    const scheduled=jobScheduleAt(queue[i]);
+    if(scheduled===null) {if(immediateIndex<0)immediateIndex=i;continue;}
+    if(scheduled<=now&&scheduled<dueAt) {dueAt=scheduled;dueIndex=i;}
+  }
+  return dueIndex>=0?dueIndex:immediateIndex;
+}
+async function moveInterruptedReportToQueue() {
+  const saved=await api.get('pendingReport');
+  const pending=saved.pendingReport;
+  if(!pending)return;
+  await updatePendingReports(reports=>{
+    if(!reports.some(item=>item.job_id===pending.job_id&&item.status===pending.status))
+      reports.push({...pending,queued_at:new Date().toISOString()});
+    return reports;
+  },{pendingReport:null});
+}
+async function applyCancelledLocalJobs(ids) {
+  if(!Array.isArray(ids)||!ids.length)return 0;
+  const cancelled=new Set(ids.filter(id=>typeof id==='string'&&/^[a-f0-9-]{36}$/i.test(id)));
+  if(!cancelled.size)return 0;
+  const saved=await api.get(LOCAL_TASK_QUEUE_KEY);
+  const queue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+  const remaining=queue.filter(job=>!cancelled.has(job.id));
+  const removed=queue.length-remaining.length;
+  if(removed) {
+    await api.set({[LOCAL_TASK_QUEUE_KEY]:remaining});
+    await armNextScheduledTask();
+    void recordTelemetry('local_scheduled_jobs_cancelled',{count:removed,local_queue_depth:remaining.length});
+  }
+  return removed;
+}
+async function runLocalTaskQueue(pollId,version=null,config=null) {
+  let completed=null,count=0;
+  const retentionMs=3*24*60*60_000;
+  for(;;) {
+    const now=Date.now();
+    const saved=await api.get(LOCAL_TASK_QUEUE_KEY);
+    let queue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+    const fresh=queue.filter(job=>{
+      const ageFrom=Math.max(Date.parse(job.claimed_at||job.created_at||'')||0,jobScheduleAt(job)||0);
+      return !ageFrom||now-ageFrom<=retentionMs;
+    });
+    if(fresh.length!==queue.length) {
+      queue=fresh;
+      await api.set({[LOCAL_TASK_QUEUE_KEY]:queue});
+    }
+    const index=nextLocalTaskIndex(queue,now);
+    if(index<0)break;
+    const job=queue[index];
+    const remaining=queue.filter((_,i)=>i!==index);
+    // Persist the interrupted-send marker before removing work from the stack.
+    await api.set({[LOCAL_TASK_QUEUE_KEY]:remaining,pendingReport:{
+      job_id:job.id,status:'needs_review',message:'Browser action interrupted; verify before retrying',
+      queued_at:new Date().toISOString(),
+    }});
+    activePoll.job_id=job.id;
+    void recordTelemetry('job_received',{poll_id:pollId,job_id:job.id,action:job.action,reason:'local_batch'});
+    const executeStarted=Date.now();
+    void recordTelemetry('job_execute_start',{poll_id:pollId,job_id:job.id,action:job.action,reason:'local_batch',
+      scheduled_delay_ms:jobScheduleAt(job)===null?undefined:Math.max(0,now-jobScheduleAt(job))});
+    let result;
+    try {
+      result=await execute(job);
+      void recordTelemetry('job_execute_end',{poll_id:pollId,job_id:job.id,action:job.action,
+        duration_ms:Date.now()-executeStarted,outcome:result.status,reason:'local_batch'});
+    } catch(err) {
+      void recordTelemetry('job_execute_error',{poll_id:pollId,job_id:job.id,action:job.action,
+        duration_ms:Date.now()-executeStarted,error_name:err?.name||'Error',reason:'local_batch'});
+      result={status:'needs_review',message:'Automation failed or was interrupted: '+err.message+'. Check the tab before retrying.'};
+    }
+    const report={job_id:job.id,...result,queued_at:new Date().toISOString()};
+    await updatePendingReports(reports=>{
+      reports.push(report);
+      return reports;
+    },{pendingReport:null});
+    void recordTelemetry('job_report_queued',{poll_id:pollId,job_id:job.id,outcome:result.status});
+    completed={job_id:job.id,...result,...(version?{version}:{})};
+    activePoll.job_id=null;
+    count++;
+    flushPendingAsync(config);
+  }
+  const scheduled=await armNextScheduledTask();
+  return completed?{...completed,batch_jobs_completed:count,
+    ...(scheduled!==null?{next_scheduled_at:new Date(scheduled).toISOString()}:{})}:
+    scheduled!==null?{idle:true,waiting_until:new Date(scheduled).toISOString()}:null;
+}
+async function closeIdleChatTabs() {
+  if(housekeepingRunning||polling)return;
+  housekeepingRunning=true;
+  try {
+    const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
+    if(polling)return;
+    const cutoff=Date.now()-HOUSEKEEPING_AGE_MS;
+    const candidate=tabs.filter(tab=>Number.isInteger(tab.id)&&!tab.active&&
+      Number.isFinite(tab.lastAccessed)&&tab.lastAccessed<=cutoff&&validChatUrl(tab.url))
+      .sort((a,b)=>a.lastAccessed-b.lastAccessed)[0];
+    if(!candidate)return;
+    const job={id:globalThis.crypto?.randomUUID?.()||String(Date.now()),action:'probe',local_housekeeping:true};
+    const observed=(await runDriver(driverScript(),candidate,{...job,action:'probe'},{timeoutMs:5000}))?.result;
+    if(polling||!observed||observed.draft!==false||observed.answering!==false)return;
+    const current=await chrome.tabs.get(candidate.id);
+    if(polling||current.active||!Number.isFinite(current.lastAccessed)||
+      current.lastAccessed>Date.now()-HOUSEKEEPING_AGE_MS)return;
+    await chrome.tabs.remove(candidate.id);
+  } catch { /* Local memory cleanup is best effort; never report or block dispatch. */ }
+  finally {housekeepingRunning=false;}
+}
 async function poll() {
   const pollId=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
   if(polling) {
-    await recordTelemetry('poll_skipped_busy',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
+    void recordTelemetry('poll_skipped_busy',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
     try {
       const {config}=await api.get('config');
-      await recordTelemetry('busy_heartbeat_start',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
-      await sendHeartbeat(config);
-      await recordTelemetry('busy_heartbeat_end',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
-      return {busy:true};
-    } catch(err) {
-      await recordTelemetry('busy_heartbeat_error',{poll_id:pollId,error_name:err?.name||'Error'});
-      return {busy:true,error:String(err.message||err)};
-    }
+      if(config?.token&&config?.url) {
+        flushPendingAsync(config);
+        void sendHeartbeatAsync(config,pollId);
+      }
+    } catch {}
+    return {busy:true};
   }
   polling=true;
   const pollStarted=Date.now();
   activePoll={poll_id:pollId,started_at:pollStarted,job_id:null};
-  let config=null,outcome='error';
-  await recordTelemetry('poll_start',{poll_id:pollId});
+  let config=null,outcome='error',idleHousekeeping=false,completed=null,reason='queue_empty';
+  void recordTelemetry('poll_start',{poll_id:pollId});
   try {
     config=(await api.get('config')).config;
-    await recordTelemetry('poll_config_loaded',{poll_id:pollId,commands_enabled:!!config?.enabled,
-      pending_report:!!(await api.get('pendingReport')).pendingReport});
-    if(!config?.token || !config?.url) {outcome='unconfigured';return {unconfigured:true};}
-    await flushPending(config);
-    await recordTelemetry('heartbeat_start',{poll_id:pollId});
-    const version=await sendHeartbeat(config);
-    await recordTelemetry('heartbeat_end',{poll_id:pollId,update_state:version.update_state});
-    // Activate newly installed files here, where no job is running. The separate
-    // revision alarm fires together with this one and then always sees a poll in
-    // progress, so on its own it may never get a turn.
-    if(version.update_state!=='current') await checkDevReload({fromPoll:true});
-    if(!config.enabled) {outcome='commands_disabled';return {commands_disabled:true,heartbeat_sent:true,version};}
-    if(version.update_state!=='current') {
-      outcome='commands_blocked';
-      await recordTelemetry('poll_commands_blocked',{poll_id:pollId,reason:'runtime_revision_unverified',update_state:version.update_state});
-      return {commands_blocked:true,reason:'Running version is not verified against installed files',heartbeat_sent:true,version};
+    await moveInterruptedReportToQueue();
+    // Work already durably stored in Chrome executes before any network request.
+    const localResult=await runLocalTaskQueue(pollId,null,config);
+    if(localResult?.batch_jobs_completed)completed=localResult;
+    if(!localResult||localResult?.batch_jobs_completed||localResult?.idle||localResult?.waiting_until||localResult?.next_scheduled_at)
+      idleHousekeeping=true;
+    flushPendingAsync(config);
+    if(!config?.token||!config?.url||!config.enabled) {
+      outcome=completed?'local_only':!config?.token?'unconfigured':'commands_disabled';
+      // Even with command execution disabled, publish runtime status and queued telemetry.
+      // This remains detached: heartbeat latency never holds the local executor or poll lock.
+      if(config?.token&&config?.url)void sendHeartbeatAsync(config,pollId);
+      return completed||localResult||{unconfigured:!config?.token,commands_disabled:!!config?.token&&!config?.enabled};
     }
-    let completed;
-    for(;;) {
-      config=(await api.get('config')).config;
-      if(!config?.enabled) {outcome='commands_disabled';return completed||{commands_disabled:true};}
-      if(completed&&(await sendHeartbeat(config)).update_state!=='current') {outcome='commands_blocked';return completed;}
+    const version=await runningVersion();
+    if(version.update_state!=='current') {
+      await checkDevReload({fromPoll:true});
+      outcome='commands_blocked';
+      void recordTelemetry('poll_commands_blocked',{poll_id:pollId,reason:'runtime_revision_unverified',update_state:version.update_state});
+      void sendHeartbeatAsync(config,pollId);
+      return completed||{commands_blocked:true,reason:'Running version is not verified against installed files',version};
+    }
+    let handshakeSent=false;
+    for(let request=0;request<4;request++) {
+      const saved=await api.get([LOCAL_TASK_QUEUE_KEY,PENDING_REPORTS_KEY,'pendingReport']);
+      const localQueue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+      const localReports=Array.isArray(saved[PENDING_REPORTS_KEY])?saved[PENDING_REPORTS_KEY]:[];
+      const known=[...new Set([
+        ...localQueue.map(job=>job?.id),
+        ...(saved.pendingReport?.job_id?[saved.pendingReport.job_id]:[]),
+        ...localReports.map(report=>report?.job_id),
+      ].filter(id=>typeof id==='string'&&/^[a-f0-9-]{36}$/i.test(id)))].slice(0,LOCAL_KNOWN_JOB_LIMIT);
+      const capacity=LOCAL_QUEUE_LIMIT-localQueue.length;
+      const batchSize=Math.min(16,capacity);
+      if(batchSize<=0) {reason='local_queue_full';break;}
       const requestStarted=Date.now();
-      await recordTelemetry('relay_poll_start',{poll_id:pollId});
+      void recordTelemetry('relay_poll_start',{poll_id:pollId,queue_depth:localQueue.length});
       let data;
-      try {data=await relayFetch(config,'GET','/device/poll',undefined,{
-        'X-Launcher-Poll-Id':pollId,'X-Launcher-Worker-Id':WORKER_ID,
-      });}
-      catch(err) {
-        await recordTelemetry('relay_poll_error',{poll_id:pollId,duration_ms:Date.now()-requestStarted,error_name:err?.name||'Error'});
+      try {
+        data=await relayFetch(config,'GET','/device/poll?batch='+batchSize,undefined,{
+          'X-Launcher-Poll-Id':pollId,'X-Launcher-Worker-Id':WORKER_ID,
+          'X-Launcher-Local-Jobs':known.join(','),
+        });
+      } catch(err) {
+        void recordTelemetry('relay_poll_error',{poll_id:pollId,duration_ms:Date.now()-requestStarted,error_name:err?.name||'Error'});
         throw err;
       }
-      const job=data.job;
-      await recordTelemetry('relay_poll_response',{poll_id:pollId,duration_ms:Date.now()-requestStarted,
-        outcome:job?'job_received':'queue_empty',job_id:job?.id,action:job?.action});
-      if(!job) {outcome=completed?'completed':'idle';return completed||{idle:true,heartbeat_sent:true,version};}
-      activePoll.job_id=job.id;
-      await recordTelemetry('job_received',{poll_id:pollId,job_id:job.id,action:job.action});
-      await api.set({pendingReport:{job_id:job.id,status:'needs_review',
-        message:'Browser action interrupted; verify before retrying'}});
-      let result;
-      const executeStarted=Date.now();
-      await recordTelemetry('job_execute_start',{poll_id:pollId,job_id:job.id,action:job.action});
-      try {
-        result=await execute(job);
-        await recordTelemetry('job_execute_end',{poll_id:pollId,job_id:job.id,action:job.action,
-          duration_ms:Date.now()-executeStarted,outcome:result.status});
-      } catch(err) {
-        await recordTelemetry('job_execute_error',{poll_id:pollId,job_id:job.id,action:job.action,
-          duration_ms:Date.now()-executeStarted,error_name:err?.name||'Error'});
-        result={status:'needs_review',message:'Automation failed or was interrupted: '+err.message+'. Check the tab before retrying.'};
+      if(data.reason==='heartbeat_not_current_session'&&!handshakeSent) {
+        // Only a Relay process restart needs a synchronous handshake before claim.
+        await sendHeartbeat(config);
+        handshakeSent=true;
+        data=await relayFetch(config,'GET','/device/poll?batch='+batchSize,undefined,{
+          'X-Launcher-Poll-Id':pollId,'X-Launcher-Worker-Id':WORKER_ID,
+          'X-Launcher-Local-Jobs':known.join(','),
+        });
       }
-      await api.set({pendingReport:{job_id:job.id,...result}});
-      await recordTelemetry('job_report_start',{poll_id:pollId,job_id:job.id,outcome:result.status});
-      await flushPending(config);
-      await recordTelemetry('job_report_end',{poll_id:pollId,job_id:job.id,outcome:result.status});
-      completed={job_id:job.id,...result,version};
-      activePoll.job_id=null;
-      if(['blocked','needs_review','failed'].includes(result.status)) {outcome=result.status;return completed;}
+      await applyCancelledLocalJobs(data.cancelled_job_ids);
+      const jobs=Array.isArray(data.jobs)&&data.jobs.length?data.jobs:(data.job?[data.job]:[]);
+      reason=data.reason||'queue_empty';
+      void recordTelemetry('relay_poll_response',{poll_id:pollId,duration_ms:Date.now()-requestStarted,
+        outcome:jobs.length?'job_received':reason,reason,blocking_job_id:data.blocking_job_id,
+        queued_count:data.queued_count,job_id:data.job?.id,action:data.job?.action,count:jobs.length});
+      if(!jobs.length) {
+        idleHousekeeping=reason==='queue_empty'||reason==='no_eligible_job';
+        break;
+      }
+      const latest=await api.get(LOCAL_TASK_QUEUE_KEY);
+      const current=Array.isArray(latest[LOCAL_TASK_QUEUE_KEY])?latest[LOCAL_TASK_QUEUE_KEY]:[];
+      const ids=new Set(current.map(job=>job.id));
+      const combined=[...current,...jobs.filter(job=>!ids.has(job.id))];
+      await api.set({[LOCAL_TASK_QUEUE_KEY]:combined});
+      await armNextScheduledTask();
+      const batchResult=await runLocalTaskQueue(pollId,version,config);
+      if(batchResult?.batch_jobs_completed)completed=batchResult;
+      if(!batchResult||batchResult?.batch_jobs_completed||batchResult?.idle||batchResult?.waiting_until||batchResult?.next_scheduled_at)
+        idleHousekeeping=true;
+      flushPendingAsync(config);
+      if(jobs.length<batchSize) {
+        idleHousekeeping=idleHousekeeping||reason==='queue_empty'||reason==='no_eligible_job'||
+          !!batchResult?.waiting_until||!!batchResult?.next_scheduled_at;
+        break;
+      }
     }
+    // Heartbeat and report delivery are status channels, not execution gates.
+    if(!handshakeSent)void sendHeartbeatAsync(config,pollId);
+    const waiting=await armNextScheduledTask();
+    outcome=completed?'batch_completed':idleHousekeeping?'idle':reason;
+    return completed|| (waiting!==null?{idle:true,waiting_until:new Date(waiting).toISOString(),reason}:
+      {idle:reason==='queue_empty',blocked:reason!=='queue_empty',reason});
   } catch(err) {
     outcome='error';
-    await recordTelemetry('poll_error',{poll_id:pollId,error_name:err?.name||'Error'});
+    void recordTelemetry('poll_error',{poll_id:pollId,error_name:err?.name||'Error'});
     await api.set({lastError:{message:String(err.message||err).slice(0,350),at:new Date().toISOString()}});
-    return {error:String(err.message||err)};
+    return completed||{error:String(err.message||err)};
   } finally {
-    await recordTelemetry('poll_end',{poll_id:pollId,duration_ms:Date.now()-pollStarted,
+    void recordTelemetry('poll_end',{poll_id:pollId,duration_ms:Date.now()-pollStarted,
       outcome,job_id:activePoll?.job_id,storage_failures:telemetryStorageFailures});
     polling=false;activePoll=null;
+    if(idleHousekeeping)void closeIdleChatTabs();
   }
 }
 chrome.runtime.onInstalled.addListener(()=>{void recordTelemetry('runtime_installed');void setAlarm();void armDevReload();void poll();});
@@ -904,6 +1116,7 @@ chrome.alarms.onAlarm.addListener(alarm=>{
     void captureBrowserSnapshot('poll_alarm');
     void poll();
   }
+  if(alarm.name===SCHEDULED_ALARM) {void recordTelemetry('alarm_fired',{stage:'scheduled_task'});void poll();}
   if(alarm.name===REVISION_ALARM) {void recordTelemetry('alarm_fired',{stage:'revision_alarm'});void checkDevReload();}
 });
 chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
@@ -944,12 +1157,13 @@ chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
     }
     if(message.type==='GET_VERSION') {
       const version=await runningVersion();
-      const {config,lastHeartbeatAt,lastError,pendingReport,serverDeviceName,serverBookSlots}=await api.get(
-        ['config','lastHeartbeatAt','lastError','pendingReport','serverDeviceName','serverBookSlots']);
+      const {config,lastHeartbeatAt,lastError,pendingReport,pendingReports,serverDeviceName,serverBookSlots}=await api.get(
+        ['config','lastHeartbeatAt','lastError','pendingReport',PENDING_REPORTS_KEY,'serverDeviceName','serverBookSlots']);
+      const reportCount=Array.isArray(pendingReports)?pendingReports.length:0;
       return {...version,device_name:serverDeviceName||(config?.deviceId==='desktop'?'Маяк':config?.deviceId||null),book_slots:serverBookSlots??null,
         accepting_commands:!!config?.enabled,
         last_heartbeat_at:lastHeartbeatAt||null,last_connection_error:lastError?.message||null,
-        pending_send:!!pendingReport};
+        pending_send:!!pendingReport||reportCount>0,pending_reports_count:reportCount};
     }
     throw new Error('Unknown action');
   })().then(reply,err=>reply({error:err.message}));

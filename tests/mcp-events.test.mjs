@@ -138,8 +138,8 @@ test('a callback that does not echo the challenge is refused',async t=>{
     webhookSender()),/invalid_url/,'only HTTPS to public addresses in production');
 });
 
-test('one fact gives one event; blocked/needs_review/closed notify; 410 ends the subscription',async t=>{
-  const {q,sent,sender}=harness(await tempFile(t),{statuses:[200,200,410]});
+test('one fact gives one event; blocked/needs_review notify; close is not an event; 410 ends subscription',async t=>{
+  const {q,sent,sender}=harness(await tempFile(t),{statuses:[200,410]});
   await subscribeTo(q,sender,JOB_EVENT);
   const a=await q.enqueue({action:'start',prompt:'next'});
   await q.claim('desktop');
@@ -148,11 +148,8 @@ test('one fact gives one event; blocked/needs_review/closed notify; 410 ends the
   await flush(q,sender);
   assert.equal(sent.length,1);
   assert.deepEqual([sent[0].data.status,sent[0].data.execution],['blocked','not_started']);
-  const b=await q.enqueue({action:'close',chat_ref:ID});
-  await q.claim('desktop');
-  await q.report('desktop',{job_id:b.id,status:'closed',chat_url:URL,message:'Closed 1 tab(s)'});
-  await flush(q,sender);
-  assert.equal(sent.at(-1).data.status,'closed');
+  await assert.rejects(q.enqueue({action:'close',chat_ref:ID}),/Invalid action/,
+    'local tab cleanup must not produce a Relay job or status event');
   const c=await q.enqueue({action:'start',prompt:'x'});
   await q.claim('desktop');
   await q.report('desktop',{job_id:c.id,status:'needs_review'});

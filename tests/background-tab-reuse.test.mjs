@@ -11,7 +11,7 @@ const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
 function fixture(openTabs=[],opts={}) {
-  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],backgroundTimeouts:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[]};
+  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],backgroundTimeouts:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[],alarms:[]};
   const state=opts.state||{}, deadlines=new Map();
   let releaseScript;
   const tabs=new Map(openTabs.map(t=>[t.id,{status:'complete',windowId:1,...t}]));
@@ -21,7 +21,7 @@ function fixture(openTabs=[],opts={}) {
   let reads=0;
   const chrome={
     storage:{local:{get:async()=>({...state}),set:async value=>Object.assign(state,value)}},
-    alarms:{create:async()=>{},clear:async()=>{},onAlarm:{addListener:()=>{}}},
+    alarms:{create:async(name,info)=>{calls.alarms.push({name,...info});},clear:async name=>{calls.alarms.push({name,cleared:true});},onAlarm:{addListener:()=>{}}},
     runtime:{getURL:()=>'',reload:()=>{},onInstalled:{addListener:()=>{}},
       onStartup:{addListener:()=>{}},onMessage:{addListener:()=>{}}},
     tabs:{
@@ -134,7 +134,7 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
     const f=fixture([{id:21,url:CHAT}],{hangAt,
       state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
       fetch:async(url,options)=>({ok:true,json:async()=>{
-        if(url.endsWith('/device/poll')){const next=delivered?null:job;delivered=true;return {job:next};}
+        if(url.includes('/device/poll')){const next=delivered?null:job;delivered=true;return {job:next};}
         const body=JSON.parse(options.body);reports.push(body);return {ok:true};
       }}),
     });
@@ -143,7 +143,12 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
     for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.calls.injections.length,hangAt);
     assert.equal((await f.sandbox.poll()).busy,true);
-    assert.equal(reports.filter(r=>r.type==='heartbeat').length,2,'existing alarm heartbeats during a long read');
+    const heartbeatCount=()=>reports.filter(r=>r.type==='heartbeat').length;
+    const waitForHeartbeats=async expected=>{
+      for(let i=0;i<100&&heartbeatCount()<expected;i++)await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(heartbeatCount(),expected);
+    };
+    await waitForHeartbeats(1);
     assert.equal(reports.filter(r=>r.job_id===job.id).length,0,'busy heartbeat cannot flush the interrupted-action placeholder');
     f.fireDeadline();
     const result=await pending;
@@ -151,9 +156,9 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
     assert.match(result.message,['start','continue'].includes(action)?/delivery.*unconfirmed/i:/read-only.*timed out/i);
     assert.equal(f.state.pendingReport,null);
     assert.equal(f.deadlines.size,0,'deadline timer cleaned up');
-    assert.equal(reports.filter(r=>r.type==='heartbeat').length,2);
+    await waitForHeartbeats(2);
     assert.equal((await f.sandbox.poll()).idle,true);
-    assert.equal(reports.filter(r=>r.type==='heartbeat').length,3);
+    await waitForHeartbeats(3);
     assert.equal(reports.filter(r=>r.job_id===job.id).length,1);
     f.releaseScript();
     for(let i=0;i<20;i++) await Promise.resolve();
@@ -207,7 +212,7 @@ test('book Stop waits for a committed ChatGPT host before injecting through poll
     driverResults:[{status:'stopped',chat_url:CHAT,message:'Exact book turn stopped in ChatGPT UI'}],
     state:{config:{url:'https://relay.example',token:'x'.repeat(32),deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>({ok:true,json:async()=>{
-      if(url.endsWith('/device/poll')){const next=delivered?null:job;delivered=true;return {job:next};}
+      if(url.includes('/device/poll')){const next=delivered?null:job;delivered=true;return {job:next};}
       reports.push(JSON.parse(options.body));return {ok:true};
     }}),
   });
@@ -231,7 +236,7 @@ test('injection denial reports current tab categories without disclosing redirec
     const f=fixture([{id:21,url:CHAT}],{injectionFailure:true,redirectUrl,removeOnFailure,
       state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
       fetch:async(url,options)=>({ok:true,json:async()=>{
-        if(url.endsWith('/device/poll')) return {job};
+        if(url.includes('/device/poll')) return {job};
         reports.push(JSON.parse(options.body));return {ok:true};
       }}),
     });
@@ -629,7 +634,7 @@ test('open-only never reloads or probes the tab',async()=>{
 });
 
 
-test('failed retired-book Chrome inspection does not loop new close jobs through background poll',async t=>{
+test('retired book finalization does not enqueue Relay tab cleanup',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'launcher-retired-close-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const q=new FileQueue(join(dir,'queue.json'),{desktop:'test-'+'x'.repeat(32)});
@@ -641,12 +646,17 @@ test('failed retired-book Chrome inspection does not loop new close jobs through
   await q.report('desktop',{job_id:started.id,status:'sent',chat_url:CHAT});
   await q.bookActivity({book_task_id:original.job_id,state:'finalized',next_action:'done'});
   await q.tick();
-  await q.closeRetiredBookChats();
+  assert.equal(await q.claim('desktop'),null,'finalization must not reserve the browser executor for cleanup');
+  await assert.rejects(q.enqueue({action:'close',chat_url:CHAT,device_id:'desktop'}),/Invalid action/);
+  const saved=JSON.parse(await readFile(q.file,'utf8'));
+  assert.equal(saved.jobs.some(job=>job.action==='close'),false);
+  assert.equal(typeof q.closeRetiredBookChats,'undefined');
+  return;
   const reports=[];
   const f=fixture([{id:21,url:CHAT}],{injectionFailure:true,
     state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>({ok:true,json:async()=>{
-      if(url.endsWith('/device/poll'))return {job:await q.claim('desktop')};
+      if(url.includes('/device/poll'))return {job:await q.claim('desktop')};
       const body=JSON.parse(options.body);
       if(body.job_id){reports.push(body);await q.report('desktop',body);}
       return {ok:true};
@@ -664,54 +674,26 @@ test('failed retired-book Chrome inspection does not loop new close jobs through
   assert.equal(await q.claim('desktop'),null,'same permanently unreadable retired tab must not monopolize Chrome');
 });
 
-test('close-chat closes only idle tabs of that conversation',async()=>{
+test('Relay-facing execute refuses close; cleanup is not a server action',async()=>{
   const f=fixture([{id:40,url:CHAT},{id:41,url:OTHER}]);
-  const result=await f.execute({action:'close',chat_url:CHAT,id:'close-1'});
-  assert.equal(result.status,'closed');
-  assert.deepEqual(f.calls.removed,[40]);
-  assert.deepEqual(f.calls.created,[]);
+  await assert.rejects(f.execute({action:'close',chat_url:CHAT,id:'close-1'}),/Unsupported browser action/);
+  assert.equal(f.calls.removed,undefined,'the Relay task executor cannot close tabs');
 });
 
-test('close-chat leaves a tab with a draft or a reply in progress open',async()=>{
-  for(const probe of [{draft:true,answering:false},{draft:false,answering:true}]) {
-    const f=fixture([{id:42,url:CHAT}],{probe});
-    const result=await f.execute({action:'close',chat_url:CHAT,id:'close-2'});
-    assert.equal(result.status,'blocked',JSON.stringify(probe));
-    assert.equal(f.calls.removed,undefined);
-  }
-});
-
-test('close-chat stops after one probe times out at five seconds',async()=>{
-  const f=fixture([{id:52,url:CHAT},{id:53,url:CHAT}],{hangAt:2});
-  const pending=f.execute({action:'close',chat_url:CHAT,id:'close-timeout'});
-  for(let i=0;i<100&&f.deadlines.size===0;i++)await Promise.resolve();
-  assert.equal(f.deadlines.size,1);
-  assert.ok(f.calls.delays.includes(5000),'housekeeping probe is bounded to five seconds');
-  f.fireDeadline();
-  const result=await pending;
-  assert.equal(result.status,'blocked');
-  assert.match(result.message,/inspection failed: Read-only browser inspection timed out/);
-  assert.deepEqual(f.calls.injections,[52,52],'the next matching tab is not probed after the first timeout');
-  assert.equal(f.calls.removed,undefined,'an unreadable tab is never closed');
-  f.releaseScript();
-});
-
-test('close-chat with no open tab is simply done',async()=>{
-  const f=fixture([{id:43,url:OTHER}]);
-  const result=await f.execute({action:'close',chat_url:CHAT,id:'close-3'});
-  assert.equal(result.status,'closed');
-  assert.match(result.message,/No open tab/);
-});
-
-test('close-chat reports partial closure truthfully when another matching tab is still answering',async()=>{
-  const f=fixture([{id:44,url:CHAT},{id:45,url:CHAT},{id:46,url:OTHER}]);
-  const execute=f.sandbox.chrome.scripting.executeScript;
-  f.sandbox.chrome.scripting.executeScript=async params=>
-    params.target.tabId===45&&!params.files?[{result:{draft:false,answering:true}}]:execute(params);
-  const result=await f.execute({action:'close',chat_url:CHAT,id:'close-partial'});
-  assert.equal(result.status,'blocked');
-  assert.deepEqual(f.calls.removed,[44]);
-  assert.match(result.message,/still answering/);
+test('idle housekeeping closes only an old inactive verified tab after the Relay queue is empty',async()=>{
+  const stale=Date.now()-25*60*60_000;
+  const f=fixture([{id:40,url:CHAT,active:false,lastAccessed:stale},
+    {id:41,url:OTHER,active:true,lastAccessed:stale}],{
+    state:{config:{url:'https://relay.example',token:'device',enabled:true}},
+    fetch:async(url)=>({ok:true,json:async()=>url.includes('/device/poll')?
+      {job:null,jobs:[],reason:'queue_empty'}:{ok:true}})
+  });
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  const result=await f.sandbox.poll();
+  assert.equal(result.idle,true);
+  for(let i=0;i<50&&!f.calls.removed?.length;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.calls.removed,[40],'only the stale, inactive, read-only verified tab is removed');
+  assert.ok(!f.calls.driverActions?.includes('close'),'cleanup uses a local probe, not a Relay close command');
 });
 
 test('book tabs join one named group in each Chrome window, including subsequent launches',async()=>{
@@ -811,25 +793,135 @@ test('missing refresh button reports bounded visible labels and path without cli
   assert.equal(result.message.includes('private=omitted'),false);
 });
 
+test('local stack runs without Relay and report failures do not block later jobs',async()=>{
+  const queued=[1,2,3].map(n=>({id:'offline-'+n,action:'read',chat_url:CHAT}));
+  const f=fixture([],{state:{config:{enabled:false,url:null,token:null},launcherTaskQueue:queued}});
+  const executions=[];
+  f.sandbox.execute=async job=>{executions.push(job.id);return {status:'read',chat_url:CHAT};};
+  const result=await f.sandbox.poll();
+  assert.deepEqual(executions,['offline-1','offline-2','offline-3']);
+  assert.equal(result.batch_jobs_completed,3);
+  assert.deepEqual(f.state.launcherTaskQueue,[]);
+  assert.equal(f.state.pendingReports.length,3,'status receipts are kept locally when Relay is absent');
+});
+
+test('a due scheduled task outranks ordinary work already in the local stack',async()=>{
+  const due=new Date(Date.now()-1000).toISOString();
+  const queued=[
+    {id:'ordinary',action:'read',chat_url:CHAT},
+    {id:'scheduled-due',action:'read',chat_url:CHAT,scheduled_at:due},
+  ];
+  const f=fixture([],{state:{config:{enabled:false,url:null,token:null},launcherTaskQueue:queued}});
+  const executions=[];
+  f.sandbox.execute=async job=>{executions.push(job.id);return {status:'read',chat_url:CHAT};};
+  await f.sandbox.poll();
+  assert.deepEqual(executions,['scheduled-due','ordinary']);
+});
+
+test('a future scheduled task stays local and arms its exact Chrome alarm',async()=>{
+  const future=Date.now()+10*60_000;
+  const queued=[{id:'later',action:'read',chat_url:CHAT,scheduled_at:new Date(future).toISOString()}];
+  const f=fixture([],{state:{config:{enabled:false,url:null,token:null},launcherTaskQueue:queued}});
+  let executions=0;
+  f.sandbox.execute=async()=>{executions++;return {status:'read',chat_url:CHAT};};
+  const result=await f.sandbox.poll();
+  assert.equal(executions,0);
+  assert.equal(result.waiting_until,new Date(future).toISOString());
+  assert.equal(f.state.launcherTaskQueue.length,1);
+  const scheduledAlarm=f.calls.alarms.find(alarm=>alarm.name==='chatgpt-mcp-launcher-scheduled');
+  assert.deepEqual(scheduledAlarm,{name:'chatgpt-mcp-launcher-scheduled',when:future});
+});
+
+test('idle local housekeeping runs while a future task waits, without Relay or blocking the poll',async()=>{
+  const future=Date.now()+10*60_000;
+  const old=Date.now()-25*60*60_000;
+  const queued=[{id:'later-offline',action:'read',chat_url:CHAT,scheduled_at:new Date(future).toISOString()}];
+  const f=fixture([{id:21,url:CHAT,active:false,lastAccessed:old}],{state:{
+    config:{enabled:false,url:null,token:null},launcherTaskQueue:queued,
+  }});
+  let executions=0;
+  f.sandbox.execute=async()=>{executions++;return {status:'read',chat_url:CHAT};};
+  const result=await f.sandbox.poll();
+  assert.equal(executions,0,'future task is not executed early');
+  assert.equal(result.waiting_until,new Date(future).toISOString());
+  assert.deepEqual(f.state.launcherTaskQueue,queued,'future work remains durable in Chrome storage');
+  for(let i=0;i<100&&!(f.calls.removed||[]).includes(21);i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.calls.removed,[21],
+    'idle cleanup runs locally while Relay is unavailable and a scheduled task is waiting');
+});
+
+test('a Relay cancellation removes a future local task before its scheduled time',async()=>{
+  const jobId='00000000-0000-4000-8000-000000000001';
+  const future=Date.now()+10*60_000;
+  const f=fixture([],{state:{
+    config:{enabled:true,url:'https://relay.example',token:'device'},
+    launcherTaskQueue:[{id:jobId,action:'read',chat_url:CHAT,scheduled_at:new Date(future).toISOString()}],
+  },fetch:async url=>({ok:true,json:async()=>url.includes('/device/poll')?
+    {job:null,jobs:[],reason:'queue_empty',cancelled_job_ids:[jobId]}:{ok:true}})});
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  let executions=0;
+  f.sandbox.execute=async()=>{executions++;return {status:'read',chat_url:CHAT};};
+  const result=await f.sandbox.poll();
+  assert.equal(executions,0);
+  assert.deepEqual(f.state.launcherTaskQueue,[]);
+  assert.equal(result.idle,true);
+  assert.ok(f.calls.alarms.some(alarm=>alarm.name==='chatgpt-mcp-launcher-scheduled'&&alarm.cleared),
+    'removing the final scheduled job clears its alarm');
+});
+
+test('local task and report storage expires after three days and stays bounded',async()=>{
+  const old=new Date(Date.now()-4*24*60*60_000).toISOString();
+  const recent=new Date().toISOString();
+  const pendingReports=Array.from({length:300},(_,i)=>({
+    job_id:'local-report-'+i,status:'read',queued_at:recent,
+  }));
+  const f=fixture([],{state:{
+    config:{enabled:false,url:null,token:null},
+    launcherTaskQueue:[
+      {id:'stale-local-task',action:'read',chat_url:CHAT,created_at:old},
+      {id:'fresh-local-task',action:'read',chat_url:CHAT,created_at:recent},
+    ],
+    pendingReports,
+  }});
+  const executions=[];
+  f.sandbox.execute=async job=>{executions.push(job.id);return {status:'read',chat_url:CHAT};};
+  await f.sandbox.poll();
+  assert.deepEqual(executions,['fresh-local-task'],'expired local tasks are pruned without execution');
+  assert.deepEqual(f.state.launcherTaskQueue,[]);
+  assert.equal(f.state.pendingReports.length,255,'pending report FIFO has a hard cap');
+  assert.equal(f.state.pendingReports.some(report=>report.job_id==='local-report-0'),false,
+    'oldest reports are removed when the bounded FIFO is full');
+});
+
 test('one poll drains queued deliveries serially without waiting for another alarm',async()=>{
   const queued=[1,2,3].map(n=>({id:'drain-'+n,action:'read',chat_url:CHAT}));
   let claims=0,active=0,maxActive=0;
-  const executions=[],reports=[];
+  const executions=[],reports=[],snapshots=[];
+  let firstTail=null;
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>({ok:true,json:async()=>{
-      if(url.endsWith('/device/poll')) {claims++;return {job:queued.shift()||null};}
+      if(url.includes('/device/poll')) {claims++;return {jobs:claims===1?queued.splice(0):[],reason:claims===1?'job_claimed':'queue_empty'};}
       const body=JSON.parse(options.body);if(body.job_id)reports.push(body.job_id);return {ok:true};
     }})});
   f.sandbox.runningVersion=async()=>({update_state:'current'});
   f.sandbox.execute=async job=>{
     active++;maxActive=Math.max(maxActive,active);await Promise.resolve();
+    snapshots.push({job_id:job.id,queue:Array.from(f.state.launcherTaskQueue||[],item=>item.id)});
+    if(job.id==='drain-1')firstTail=Array.from(f.state.launcherTaskQueue,item=>item.id);
     executions.push(job.id);active--;return {status:'read',chat_url:CHAT};
   };
   const result=await f.sandbox.poll();
+  assert.deepEqual(firstTail,['drain-2','drain-3'],'the unstarted tail is durable before execution begins');
+  assert.deepEqual(snapshots,[
+    {job_id:'drain-1',queue:['drain-2','drain-3']},
+    {job_id:'drain-2',queue:['drain-3']},
+    {job_id:'drain-3',queue:[]},
+  ]);
   assert.deepEqual(executions,['drain-1','drain-2','drain-3']);
+  for(let i=0;i<50&&reports.length<executions.length;i++)await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(reports,executions);
   assert.equal(maxActive,1,'one browser action remains in flight');
-  assert.equal(claims,4,'stop at existing idle response');
+  assert.equal(claims,1,'one batch request delivers all available jobs');
   assert.equal(result.job_id,'drain-3');
   assert.equal(f.state.pendingReport,null);
   assert.equal((await f.sandbox.poll()).idle,true);
@@ -840,19 +932,22 @@ test('queue drain stops at an unacknowledged report and retains reconciliation',
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>{
       if(url.endsWith('/device/report')&&JSON.parse(options.body).job_id)throw Error('report unavailable');
-      return {ok:true,json:async()=>url.endsWith('/device/poll')?{job:{id:'drain-report',action:'read',chat_url:CHAT}}:{ok:true}};
+      return {ok:true,json:async()=>url.includes('/device/poll')?{job:{id:'drain-report',action:'read',chat_url:CHAT}}:{ok:true}};
     }});
   f.sandbox.runningVersion=async()=>({update_state:'current'});
   f.sandbox.execute=async()=>{claims++;return {status:'read',chat_url:CHAT};};
-  assert.match((await f.sandbox.poll()).error,/report unavailable/);
+  const result=await f.sandbox.poll();
+  assert.equal(result.job_id,'drain-report','execution completes despite report transport failure');
   assert.equal(claims,1);
-  assert.equal(f.state.pendingReport.job_id,'drain-report');
+  for(let i=0;i<50&&!f.state.pendingReports?.length;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.state.pendingReport,null);
+  assert.equal(f.state.pendingReports?.[0]?.job_id,'drain-report','the status remains durable in the local report FIFO');
 });
 
 test('serial drain does not claim another job after commands are disabled',async()=>{
   let claims=0;
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
-    fetch:async(url)=>({ok:true,json:async()=>url.endsWith('/device/poll')?
+    fetch:async(url)=>({ok:true,json:async()=>url.includes('/device/poll')?
       {job:{id:'disable-'+(++claims),action:'read',chat_url:CHAT}}:{ok:true}})});
   f.sandbox.runningVersion=async()=>({update_state:'current'});
   f.sandbox.execute=async()=>{f.state.config.enabled=false;return {status:'read',chat_url:CHAT};};
@@ -864,7 +959,7 @@ test('serial drain does not claim another job after commands are disabled',async
 test('serial drain leaves remaining work queued when the loaded version changes',async()=>{
   let claims=0,versions=0;
   const f=fixture([],{state:{config:{url:'https://relay.example',token:'fixture',deviceId:'desktop',enabled:true}},
-    fetch:async(url)=>({ok:true,json:async()=>url.endsWith('/device/poll')?
+    fetch:async(url)=>({ok:true,json:async()=>url.includes('/device/poll')?
       {job:{id:'version-'+(++claims),action:'read',chat_url:CHAT}}:{ok:true}})});
   f.sandbox.runningVersion=async()=>({update_state:++versions===1?'current':'outdated'});
   f.sandbox.execute=async()=>({status:'read',chat_url:CHAT});

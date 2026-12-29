@@ -38,7 +38,7 @@ test('persistent goal_prompt text is inserted unchanged',async t=>{
   }
 });
 
-test('serial goal keeps launching on cadence, closes predecessors safely, and stops only on goal_done',async t=>{
+test('serial goal keeps launching on cadence without routing tab cleanup through Relay',async t=>{
   const f=await fixture(t);
   const configured=await f.queue.goalSet({
     goal_id:'serial-goal',goal_prompt:GOAL_PROMPT,interval_minutes:30,
@@ -65,21 +65,16 @@ test('serial goal keeps launching on cadence, closes predecessors safely, and st
   await f.queue.report('desktop',{job_id:second.id,status:'sent',chat_url:CHAT_TWO});
   await f.queue.tick();
 
-  const closeOne=await f.queue.claim('desktop');
-  assert.equal(closeOne.action,'close');
-  assert.ok([CHAT_ONE,CHAT_OLD].includes(closeOne.chat_url),'only this goal lane predecessor tabs are retired');
-  await f.queue.report('desktop',{job_id:closeOne.id,status:'blocked',chat_url:closeOne.chat_url,
-    message:'Tab left open: ChatGPT still answering; try again later'});
-  const closeOther=await f.queue.claim('desktop');
-  assert.equal(closeOther.action,'close');
-  await f.queue.report('desktop',{job_id:closeOther.id,status:'closed',chat_url:closeOther.chat_url});
-
-  f.advance(5*60_000+1);
-  await f.queue.tick();
-  const closeRetry=await f.queue.claim('desktop');
-  assert.equal(closeRetry.action,'close');
-  assert.equal(closeRetry.chat_url,closeOne.chat_url,'busy predecessor is retried using a new close receipt');
-  await f.queue.report('desktop',{job_id:closeRetry.id,status:'closed',chat_url:closeRetry.chat_url});
+  assert.equal(await f.queue.claim('desktop'),null,
+    'successor delivery does not enqueue a close job or hold the executor');
+  const persisted=JSON.parse(await readFile(f.file,'utf8'));
+  assert.equal(persisted.jobs.some(job=>job.action==='close'),false,
+    'tab housekeeping is never represented in the Relay queue');
+  await assert.rejects(
+    f.queue.enqueue({action:'close',chat_url:CHAT_ONE,device_id:'desktop'}),
+    /Invalid action/,
+    'the Relay action contract rejects close'
+  );
 
   await f.queue.modelReport({job_id:second.id,status:'done',summary:'The whole goal is complete and verified in the project.',goal_done:true});
   assert.equal(f.queue.goalStatus('serial-goal').state,'done');
@@ -138,7 +133,7 @@ test('persistent goal cadence is serviced while an RKB activity read is still pe
   assert.equal(second.status,'claimed');
 });
 
-test('persistent goal starts stay on Mayak and outrank its ordinary queue without taking shared book work',async t=>{
+test('persistent goal starts stay on Mayak and outrank ordinary work without taking shared book slots',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'launcher-goal-book-independent-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   let now=Date.parse('2026-01-01T00:00:00.000Z');
@@ -202,11 +197,9 @@ test('persistent goal starts stay on Mayak and outrank its ordinary queue withou
   await resumed.report('desktop',{job_id:second.id,status:'sent',chat_url:CHAT_TWO});
   await resumed.tick();
 
-  const close=await resumed.claim('desktop');
-  assert.equal(close.action,'close');
-  assert.equal(close.chat_url,CHAT_ONE,
-    'the predecessor created on Mayak is closed on that same profile');
-  await resumed.report('desktop',{job_id:close.id,status:'closed',chat_url:CHAT_ONE});
+  assert.equal(await resumed.claim('desktop'),null,
+    'goal predecessor cleanup is local to Chrome and creates no Relay job');
+  assert.equal(JSON.parse(await readFile(file,'utf8')).jobs.some(job=>job.action==='close'),false);
 });
 
 test('multi-lane goal becomes done only after every lane reports completion',async t=>{
@@ -291,4 +284,33 @@ test('goal_done cannot be reported by an ordinary job or by a non-done status',a
   assert.equal(job.id,goal.lanes[0].last_job_id);
   await assert.rejects(()=>f.queue.modelReport({job_id:job.id,status:'started',goal_done:true}),
     /goal_done=true requires a done report for a goal window/);
+});
+
+test('future goal windows are preloaded only by batch claims and never delivered early to legacy polls',async t=>{
+  const f=await fixture(t);
+  const goal=await f.queue.goalSet({
+    goal_id:'scheduled-batch',goal_prompt:GOAL_PROMPT,interval_minutes:15,lanes:[{id:'main'}]
+  });
+  const first=await f.queue.claim('desktop');
+  assert.equal(first.id,goal.lanes[0].last_job_id);
+  await f.queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+  await f.queue.tick();
+  const saved=JSON.parse(await readFile(f.file,'utf8'));
+  const scheduled=saved.jobs.find(job=>job.goal_id==='scheduled-batch'&&job.status==='queued');
+  assert.ok(scheduled?.scheduled_at);
+  assert.ok(Date.parse(scheduled.scheduled_at)>f.now());
+  const legacy=await f.queue.claim('desktop',{withDecision:true});
+  assert.equal(legacy.job,null,'legacy polling never executes future work early');
+  assert.equal(legacy.reason,'no_eligible_job');
+  const urgent=await f.queue.enqueue({action:'start',prompt:'Urgent user task',device_id:'desktop',request_id:'urgent-now'});
+  const batch=await f.queue.claim('desktop',{withDecision:true,batchSize:8,batchMode:true});
+  assert.deepEqual(batch.jobs.map(job=>job.id),[urgent.job_id,scheduled.id],
+    'runnable foreground work precedes the future schedule in the preload batch');
+  assert.equal(batch.jobs[1].scheduled_at,scheduled.scheduled_at);
+  await f.queue.modelReport({job_id:first.id,status:'done',goal_done:true,summary:'Goal complete before the next scheduled window'});
+  const sync=await f.queue.claim('desktop',{withDecision:true,batchSize:8,batchMode:true,
+    knownJobIds:[urgent.job_id,scheduled.id]});
+  assert.deepEqual(sync.cancelled_job_ids,[scheduled.id],
+    'the next batch sync carries cancellation for a future goal window already copied to Chrome');
+  assert.equal(sync.jobs.length,0);
 });

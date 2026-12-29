@@ -111,41 +111,45 @@ function workerHarness({failHeartbeat=0,holdFirstHeartbeat=false}={}) {
 test('background worker persists polling telemetry until the existing heartbeat acknowledges it',async()=>{
   const h=workerHarness({failHeartbeat:1});
   const first=await h.sandbox.poll();
-  assert.equal(typeof first.error,'string');
+  assert.equal(first.commands_disabled,true,'disabled execution returns without waiting for status transport');
+  await waitFor(()=>localTelemetry(h.state).some(event=>event.event==='heartbeat_background_error'));
   const beforeAck=localTelemetry(h.state);
   assert.ok(beforeAck.length>0,'failed heartbeat leaves individual diagnostic records in chrome.storage.local');
-  assert.ok(beforeAck.some(event=>event.event==='poll_error'));
+  assert.ok(beforeAck.some(event=>event.event==='heartbeat_background_error'));
 
   const second=await h.sandbox.poll();
   assert.equal(second.commands_disabled,true);
+  await waitFor(()=>h.state.launcherTelemetryAcknowledged>0);
   const sent=h.telemetryBatches.flat();
   assert.ok(sent.some(event=>event.event==='worker_boot'));
   assert.ok(sent.some(event=>event.event==='poll_start'));
-  assert.ok(sent.some(event=>event.event==='poll_error'));
+  assert.ok(sent.some(event=>event.event==='heartbeat_background_error'));
   assert.ok(sent.some(event=>event.event==='poll_end'));
   assert.ok(h.state.launcherTelemetryAcknowledged>0,'Relay acknowledgement advances the upload cursor');
   const retained=localTelemetry(h.state);
-  assert.ok(retained.some(event=>event.event==='poll_error'),
+  assert.ok(retained.some(event=>event.event==='heartbeat_background_error'),
     'acknowledged events remain in the local export until normal retention evicts them');
   assert.equal(JSON.stringify(sent).includes(h.state.config.token),false);
 });
 
-test('overlapping alarm polling emits poll_skipped_busy with the active claimed job context',async()=>{
+test('a pending status heartbeat never holds the poll lock or starts overlapping uploads',async()=>{
   const h=workerHarness({holdFirstHeartbeat:true});
   const first=h.sandbox.poll();
   await h.firstHeartbeatStarted;
-  const second=await h.sandbox.poll();
-  assert.equal(second.busy,true);
-  h.releaseFirstHeartbeat();
   const firstResult=await first;
-  assert.equal(firstResult.commands_disabled,true);
-  await h.sandbox.poll(); // next heartbeat carries the poll_end event from the completed cycle
+  assert.equal(firstResult.commands_disabled,true,'poll completes while heartbeat transport is still unresolved');
+  const second=await h.sandbox.poll();
+  assert.equal(second.commands_disabled,true,'another poll is not blocked by status transport');
+  assert.equal(h.heartbeatCount,1,'one pending heartbeat is shared rather than uploaded twice');
+  h.releaseFirstHeartbeat();
+  await waitFor(()=>h.telemetryBatches.length===1);
+  await h.sandbox.poll(); // carries the second poll's terminal telemetry in the next heartbeat
+  await waitFor(()=>h.state.launcherTelemetryAcknowledged>0);
   const sent=h.telemetryBatches.flat();
-  const skipped=sent.find(event=>event.event==='poll_skipped_busy');
-  assert.ok(skipped,'busy alarm is explicitly recorded');
-  assert.equal(skipped.poll_id!==undefined,true);
-  assert.ok(sent.some(event=>event.event==='busy_heartbeat_start'));
+  assert.ok(sent.some(event=>event.event==='poll_start'));
   assert.ok(sent.some(event=>event.event==='poll_end'));
+  assert.equal(sent.some(event=>event.event==='poll_skipped_busy'),false,
+    'heartbeat latency does not masquerade as an active browser job');
 });
 
 test('TRACE_STAGE records categorical page-driver outcomes without accepting private content',async()=>{
@@ -162,6 +166,7 @@ test('TRACE_STAGE records categorical page-driver outcomes without accepting pri
   await waitFor(()=>invalidResponse!==undefined);
   assert.equal(invalidResponse?.ok,true);
   await h.sandbox.poll();
+  await waitFor(()=>h.telemetryBatches.flat().some(event=>event.event==='page_driver_stage'&&event.job_id===jobId));
   const sent=h.telemetryBatches.flat();
   const pageEvent=sent.find(event=>event.event==='page_driver_stage'&&event.job_id===jobId);
   assert.ok(pageEvent);

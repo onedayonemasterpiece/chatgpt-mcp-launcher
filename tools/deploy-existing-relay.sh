@@ -28,13 +28,14 @@ const s=JSON.parse(readFileSync(process.env.LAUNCHER_EXISTING_QUEUE,'utf8'));
 if(!Array.isArray(s.jobs))throw new Error('Invalid existing queue schema');
 const queued=s.jobs.filter(j=>j.status==='queued');
 const claimed=s.jobs.filter(j=>j.status==='claimed');
-// Closing a tab is optional, idempotent housekeeping: the conversation remains saved and can be reopened.
-// A continuous stream of close claims must not hold releases behind foreground work.
+// Legacy server-side close jobs are optional housekeeping. The new Relay prunes them on load;
+// only claimed foreground work is a reason to defer deployment.
+const queuedWork=queued.filter(j=>j.action!=='close');
 const blocking=claimed.filter(j=>j.action!=='close');
-const closeClaims=claimed.length-blocking.length;
+const legacyClose=queued.length-queuedWork.length+claimed.length-blocking.length;
 if(blocking.length)throw new Error('Refusing to interrupt '+blocking.length+' claimed work job(s)');
-// Queued jobs remain durable in this same queue file, backed up below.
-console.log('Preflight: no claimed work jobs; preserving '+queued.length+' queued job(s); allowing '+closeClaims+' claimed close housekeeping job(s)');
+// Foreground jobs remain durable in this same queue file, backed up below.
+console.log('Preflight: no claimed work jobs; preserving '+queuedWork.length+' queued job(s); pruning '+legacyClose+' legacy close housekeeping record(s)');
 JS
 fi
 mkdir -p -m 0700 "$BACKUP_DIR"
@@ -86,7 +87,7 @@ const denied=await check('tools/list',10,false);
 if(denied.status!==401)throw new Error('Unauthorized MCP endpoint accessible');
 const listed=await check('tools/list',11,true);
 const names=listed.body?.result?.tools?.map(x=>x.name)||[];
-for(const name of ['chatgpt_start','chatgpt_continue','chatgpt_open','chatgpt_read_reply','chatgpt_list_chats','chatgpt_retry','chatgpt_close_chat','chatgpt_coordination_set','chatgpt_coordination_close','chatgpt_device_status','chatgpt_task_status'])
+for(const name of ['chatgpt_start','chatgpt_continue','chatgpt_open','chatgpt_read_reply','chatgpt_list_chats','chatgpt_retry','chatgpt_activity_log','chatgpt_goal_set','chatgpt_goal_status','chatgpt_coordination_set','chatgpt_coordination_close','chatgpt_device_status','chatgpt_task_status'])
   if(!names.includes(name))throw new Error('Missing live MCP tool '+name);
 console.log('PASS: protected MCP tool discovery; '+names.length+' tools. No model output read.');
 JS

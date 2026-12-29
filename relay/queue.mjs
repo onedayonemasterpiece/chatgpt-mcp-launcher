@@ -5,10 +5,12 @@ import {MAX_CHATS,canonicalChatUrl,chatIdFromUrl,referenceToUrl,recordedChat} fr
 import {DeliveryError,EVENT_DEFINITIONS,JOB_EVENT,REMINDER_EVENT,eventId,subscriptionId,validSecret} from './events.mjs';
 
 const EFFORTS = ['auto', 'medium', 'high', 'xhigh'];
-const REPORT_STATES = ['sent','opened','read','closed','refreshed','blocked','failed','needs_review','stopped'];
+const REPORT_STATES = ['sent','opened','read','refreshed','blocked','failed','needs_review','stopped'];
 const MAX_REPLY = 20_000;
 // No job may stay "in progress" forever: after this long it gets a final status.
 const STALE_MS = 15 * 60_000;
+// A task already handed to Chrome's durable local packet remains valid for 3 days.
+const LOCAL_BATCH_STALE_MS = 3 * 24 * 60 * 60_000;
 const TERMINAL = ['sent','opened','read','closed','refreshed','blocked','failed','needs_review','expired','stopped'];
 // Owner's ChatGPT plugin (MCP app) settings page; refresh_tools clicks its "Refresh tools" button.
 const PLUGIN_URL = /^https:\/\/chatgpt\.com\/settings\/plugins-settings\/plugin_[a-z0-9_]+$/i;
@@ -73,7 +75,7 @@ export function validChatUrl(value) {
 const MODEL_STATES = ['started','progress','done','failed','blocked'];
 const MODEL_FINAL = ['done','failed','blocked'];
 // Statuses that always produce a job_update event for subscribers.
-const NOTIFY_STATUSES = ['blocked','failed','needs_review','expired','closed'];
+const NOTIFY_STATUSES = ['blocked','failed','needs_review','expired'];
 const MAX_SUBSCRIPTION_MS = 86_400_000;
 const MAX_OUTBOX = 1000;
 const MAX_ATTEMPTS = 5;
@@ -409,6 +411,8 @@ export class FileQueue {
         request_receipts:Array.isArray(parsed.request_receipts)?parsed.request_receipts:[],
         book_tasks:Array.isArray(parsed.book_tasks)?parsed.book_tasks:[],
         book_cycles:parsed.book_cycles||{},goals:Array.isArray(parsed.goals)?parsed.goals:[]};
+      // Remove legacy server-side housekeeping; Chrome now owns it locally.
+      this.#state.jobs=this.#state.jobs.filter(job=>job.action!=='close'||!['queued','claimed'].includes(job.status));
       // Preserve an existing shared cycle, including its already assigned rest.
       // Only its ownership changes; no work or rest clock is reset.
       for(const deviceId of Object.keys(this.devices)) {
@@ -470,12 +474,21 @@ export class FileQueue {
   async #enqueue(args) {
       const action=args.action;
       const internalBook=args[BOOK_INTERNAL]===true;
-      if(!['start','continue','open','read','close','reconcile','refresh_tools'].includes(action)&&
+      if(!['start','continue','open','read','reconcile','refresh_tools'].includes(action)&&
         !(action==='book_stop'&&internalBook))throw Error('Invalid action');
-      const noPrompt=['open','read','close','reconcile','refresh_tools','book_stop'].includes(action);
+      const noPrompt=['open','read','reconcile','refresh_tools','book_stop'].includes(action);
       if(action==='refresh_tools' && !PLUGIN_URL.test(args.plugin_url||''))
         throw Error('plugin_url must be https://chatgpt.com/settings/plugins-settings/plugin_<id>');
       let prompt=noPrompt?null:requireString(args.prompt,'prompt',MAX_PROMPT);
+      let scheduledAt=null;
+      if(args.scheduled_at!==undefined) {
+        if(!['start','continue'].includes(action))throw Error('scheduled_at is supported only for start/continue jobs');
+        if(typeof args.scheduled_at!=='string'||!Number.isFinite(Date.parse(args.scheduled_at)))
+          throw Error('scheduled_at must be an ISO-8601 timestamp with timezone');
+        const at=Date.parse(args.scheduled_at);
+        if(at>this.now()+3*24*60*60_000)throw Error('scheduled_at may be at most 3 days ahead');
+        scheduledAt=new Date(at).toISOString();
+      }
       const book=args.book;
       if(book!==undefined) {
         if(action!=='start')throw Error('book is only accepted by chatgpt_start');
@@ -530,7 +543,7 @@ export class FileQueue {
       if(requestId) {
         const existing=this.#state.jobs.find(j=>j.request_id===requestId&&j.device_id===deviceId);
         if(existing) {
-          if(existing.action!==action||existing.prompt!==prompt||
+          if(existing.action!==action||existing.prompt!==prompt||(existing.scheduled_at||null)!==scheduledAt||
             (existing.chat_url!==target && !(action==='reconcile'&&!existing.chat_url&&existing.reconcile_of===reviewSource.id))||
             (action==='reconcile'&&existing.reconcile_of!==reviewSource.id)||!sameBook(existing))
             throw Error('Idempotency key belongs to a different operation');
@@ -629,6 +642,7 @@ export class FileQueue {
         ...(sharedDispatch?{shared_dispatch:true}:{}),
         chat_url:target,slack_thread_url:args.slack_thread_url||null,
         request_id:requestId||null,status:'queued',created_at:now,
+        ...(scheduledAt?{scheduled_at:scheduledAt}:{}),
         ...(args.goal_id&&args.goal_lane_id?{goal_id:args.goal_id,goal_lane_id:args.goal_lane_id}:{}),
         ...((book||(internalBook&&args.book_task_id))?{book_task_id:book?jobId:args.book_task_id,
           book_index:book?0:args.book_index,
@@ -964,6 +978,15 @@ export class FileQueue {
       return {open:false,closed:current.id};
     });
   }
+  #goalWindowDelivered(job,at) {
+    if(!job.goal_id||!job.goal_lane_id)return;
+    const goal=this.#state.goals.find(item=>item.goal_id===job.goal_id);
+    const lane=goal?.lanes.find(item=>item.id===job.goal_lane_id);
+    if(!lane)return;
+    lane.last_started_at=at;
+    lane.next_launch_at=iso(Date.parse(at)+(goal.interval_minutes||30)*60_000);
+    goal.updated_at=at;
+  }
   #goalPrompt(goal,lane) {
     return [
       goal.goal_prompt??goal.goal_ref,
@@ -1039,17 +1062,15 @@ export class FileQueue {
       if(goal.device_id!=='desktop') {goal.device_id='desktop';changed=true;}
       for(const lane of goal.lanes) {
         if(lane.done_at)continue;
-        const due=Date.parse(lane.next_launch_at||'');
-        if(Number.isFinite(due)&&due>now)continue;
+        const previous=lane.last_job_id&&this.#state.jobs.find(job=>job.id===lane.last_job_id);
+        if(previous&&['queued','claimed'].includes(previous.status))continue;
         const sequence=(lane.run_count||0)+1;
         try {
           const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
             device_id:goal.device_id,request_id:'goal-'+goal.goal_id+'-'+lane.id+'-'+sequence,
-            goal_id:goal.goal_id,goal_lane_id:lane.id});
+            scheduled_at:lane.next_launch_at||iso(now),goal_id:goal.goal_id,goal_lane_id:lane.id});
           lane.run_count=sequence;
           lane.last_job_id=job.job_id;
-          lane.last_started_at=iso(now);
-          lane.next_launch_at=iso(now+goal.interval_minutes*60_000);
           lane.last_enqueue_error=null;
         } catch(err) {
           lane.last_enqueue_error=String(err?.message||err).slice(0,500);
@@ -1060,37 +1081,6 @@ export class FileQueue {
       if(goal.lanes.length&&goal.lanes.every(lane=>lane.done_at)) {
         goal.state='done';goal.enabled=false;goal.done_at||=iso(now);goal.updated_at=iso(now);
         changed=true;
-      }
-    }
-    return changed;
-  }
-  async #retireGoalPredecessors() {
-    const history=[...this.#state.request_receipts.map(receipt=>receipt.job),...this.#state.jobs]
-      .sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at));
-    const now=this.now();
-    let changed=false;
-    for(const goal of this.#state.goals)for(const lane of goal.lanes) {
-      const delivered=history.filter(job=>job.goal_id===goal.goal_id&&job.goal_lane_id===lane.id&&
-        job.action==='start'&&job.status==='sent'&&job.result_chat_url);
-      const current=delivered.at(-1)?.result_chat_url||null;
-      if(!current)continue; // keep the predecessor until a real successor URL is known
-      const retired=new Set([...delivered.slice(0,-1).map(job=>job.result_chat_url),lane.initial_chat_url]
-        .filter(url=>url&&url!==current));
-      for(const url of retired) {
-        const previous=history.findLast(job=>job.action==='close'&&job.goal_id===goal.goal_id&&
-          job.goal_lane_id===lane.id&&job.chat_url===url);
-        if(previous&&(['queued','claimed','closed'].includes(previous.status)||
-          now-Date.parse(previous.created_at)<5*60_000||
-          (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
-        try {
-          const owner=this.deviceForChat(url)||goal.device_id;
-          await this.#enqueue({action:'close',chat_url:url,device_id:owner,
-            request_id:'goal-close-'+lane.id+'-'+chatIdFromUrl(url)+'-'+(previous?.id||goal.goal_id),
-            goal_id:goal.goal_id,goal_lane_id:lane.id});
-          changed=true;
-        } catch(err) {
-          console.error('goal predecessor tab close',goal.goal_id,lane.id,err?.message);
-        }
       }
     }
     return changed;
@@ -1164,7 +1154,6 @@ export class FileQueue {
       }
       if(await this.#driveBooks(now)) changed=true;
       if(await this.#driveGoals(now)) changed=true;
-      if(await this.#retireGoalPredecessors()) changed=true;
       if(changed) await this.#save();
     });
   }
@@ -1385,34 +1374,6 @@ export class FileQueue {
       [id,active.filter(book=>book.device_id===id).length]));
     return {target_books:target,active_books:active.length,active_by_device:activeByDevice,
       productive_books:productive.length,window_minutes:BOOK_SILENCE_MS/60_000};
-  }
-  async closeRetiredBookChats() {
-    return this.#run(async()=>{
-      const history=[...this.#state.request_receipts.map(r=>r.job),...this.#state.jobs];
-      for(const task of this.#state.book_tasks) {
-        const current=history.find(j=>j.id===task.job_id);
-        // Do not retire the predecessor until its replacement really arrived.
-        if(task.state==='active'&&!(current?.status==='sent'&&current.result_chat_url))continue;
-        const chats=new Map(history.filter(j=>j.book_task_id===task.id&&
-          ['start','continue'].includes(j.action)&&j.status==='sent'&&j.result_chat_url)
-          .map(j=>[j.result_chat_url,j.device_id]));
-        for(const [url,deviceId] of chats) {
-          if(task.state==='active'&&url===current.result_chat_url)continue;
-          if(task.state==='active'&&history.some(j=>j.book_task_id===task.id&&j.result_chat_url===url&&
-            ['start','continue'].includes(j.action)&&!this.#bookTurnReleased(j)))continue;
-          const previous=history.findLast(j=>j.action==='close'&&j.book_task_id===task.id&&j.chat_url===url);
-          if(previous&&(['queued','claimed','closed'].includes(previous.status)||
-            Date.parse(previous.created_at)>this.now()-5*60_000||
-            (previous.status==='blocked'&&/unsent draft|inspection failed/.test(previous.message||''))))continue;
-          try {
-            await this.#enqueue({action:'close',chat_url:url,device_id:deviceId,
-              request_id:'book-close-'+chatIdFromUrl(url)+'-'+(previous?.id||task.id),
-              book_task_id:task.id,book_index:task.index,[BOOK_INTERNAL]:true});
-          } catch(err) {console.error('book tab cleanup',task.id,err.message);}
-        }
-      }
-      await this.#save();
-    });
   }
   #bookPublic(task) {
     return {book_task_id:task.id,state:task.state,ingestion_id:task.books[task.index].ingestion_id,
@@ -1654,6 +1615,7 @@ export class FileQueue {
         Object.assign(job,{status:'sent',timed_out:false,reported_at:job.reported_at||now,
           message:'Delivery confirmed by ChatGPT itself via chatgpt_report'});
         this.#markDelivered(job);
+        this.#goalWindowDelivered(job,now);
         if(job.result_chat_url) this.#recordChat(job.result_chat_url,job.device_id,job.id,'sent');
       }
       // One event per outcome per episode: a repeated identical report is not news,
@@ -1665,6 +1627,24 @@ export class FileQueue {
         if(!goal||!lane)throw Error('Goal or lane no longer exists for this job');
         lane.done_at||=now;lane.done_job_id=id;
         lane.done_summary=String(data.summary||'').slice(0,500);
+        // A lane can have one pre-created future window waiting in Relay.
+        // Once the current turn declares goal_done, cancel any not-yet-claimed
+        // successor so it cannot become a third window.
+        let cancelled=0;
+        for(const pending of this.#state.jobs) {
+          if(pending.id===id||pending.goal_id!==goal.goal_id||pending.goal_lane_id!==lane.id)continue;
+          const scheduledAt=Date.parse(pending.scheduled_at||'');
+          const notYetRunning=pending.status==='queued'||
+            (pending.status==='claimed'&&pending.local_batch&&Number.isFinite(scheduledAt)&&scheduledAt>Date.parse(now));
+          if(!notYetRunning)continue;
+          Object.assign(pending,{status:'expired',goal_window_cancelled:true,reported_at:iso(now),
+            message:'Goal lane completed before this scheduled window; local copy will be cancelled on next batch sync'});
+          cancelled++;
+        }
+        if(cancelled) {
+          lane.run_count=Math.max(0,(lane.run_count||0)-cancelled);
+          lane.last_job_id=id;
+        }
         goal.updated_at=now;
         if(goal.lanes.length&&goal.lanes.every(item=>item.done_at)) {
           goal.state='done';goal.enabled=false;goal.done_at||=now;
@@ -1689,8 +1669,13 @@ export class FileQueue {
       if(!['queued','claimed'].includes(job.status))continue;
       if(job.status==='queued'&&this.#state.book_tasks.some(t=>
         t.state==='active'&&t.job_id===job.id&&t.index===job.book_index))continue;
-      const since=Date.parse(job.status==='queued'?job.created_at:job.claimed_at);
-      if(!(now-since>STALE_MS))continue;
+      const scheduled=Date.parse(job.scheduled_at||'');
+      if(job.status==='queued'&&scheduled>now)continue;
+      const createdOrClaimed=Date.parse(job.status==='queued'?job.created_at:job.claimed_at);
+      // A preloaded future task gets its full delivery window from its scheduled time.
+      const since=Math.max(Number.isFinite(createdOrClaimed)?createdOrClaimed:now,
+        Number.isFinite(scheduled)?scheduled:0);
+      if(!(now-since>(job.local_batch?LOCAL_BATCH_STALE_MS:STALE_MS)))continue;
       const at=new Date(now).toISOString();
       if(job.status==='queued') {
         Object.assign(job,{status:'expired',reported_at:at,
@@ -1729,9 +1714,7 @@ export class FileQueue {
     const categoryOf=job=>{
       if(['start','continue'].includes(job.action))
         return job.book_task_id?'book_import':job.goal_id?'persistent_goal':'independent_task';
-      if(job.action==='close'&&(job.book_task_id||job.goal_id))return 'housekeeping';
-      if(job.action==='close'&&/^(book|goal)-close-/.test(job.request_id||''))return 'housekeeping';
-      if(['open','read','reconcile','refresh_tools','close'].includes(job.action))return 'independent_task';
+      if(['open','read','reconcile','refresh_tools'].includes(job.action))return 'independent_task';
       return 'internal_ops';
     };
     const timingOf=job=>{
@@ -1861,43 +1844,72 @@ export class FileQueue {
       timeline
     };
   }
-  async claim(deviceId,{withDecision=false}={}) {
+  #browserJob(job) {
+    const sends=job.action==='start'||job.action==='continue';
+    const effectivePrompt=(job.handoff_prefix||'')+(job.prompt||'');
+    return {...job,action:job.delivery_action||job.action,
+      ...(job.book_task_id?{slack_thread_url:null}:{}),
+      chat_url:job.delivery_action==='start'?null:job.chat_url,
+      request_id:undefined,prompt:sends?effectivePrompt+callbackFooter(job.id)+(job.book_task_id?BOOK_FOOTER:''):job.prompt,
+      mention:sends?APP_NAME:undefined,own_text:sends?effectivePrompt:undefined,
+      ...(job.action==='reconcile'?{verify_job_id:job.reconcile_of}:{})};
+  }
+  async claim(deviceId,{withDecision=false,batchSize=1,knownJobIds=[],batchMode=false}={}) {
+    if(!Number.isInteger(batchSize)||batchSize<1||batchSize>16)throw Error('batchSize must be 1-16');
+    if(!Array.isArray(knownJobIds)||knownJobIds.length>320||
+      knownJobIds.some(id=>typeof id!=='string'||!/^[a-f0-9-]{36}$/i.test(id)))
+      throw Error('knownJobIds must contain at most 320 job UUIDs');
     return this.#run(async()=>{
-      const now=this.now();
+      const now=this.now(),known=new Set(knownJobIds);
       let changed=this.#advanceBookRest(now);
       if(this.#expire(now))changed=true;
-      if(changed)await this.#save(); // rest and expiration are durable before delivery
-      // A Chrome profile is one serial browser executor, even if duplicate or restarted
-      // extension workers ask Relay for work at the same time. Return the exact blocker
-      // to the poll logger without changing the existing claim() result contract.
-      const blocking=this.#state.jobs.find(job=>job.device_id===deviceId&&job.status==='claimed');
-      if(blocking)return withDecision?{job:null,reason:'device_has_claimed_job',blocking_job_id:blocking.id}:null;
+      if(changed)await this.#save();
       const queuedBefore=this.#state.jobs.filter(job=>job.status==='queued').length;
-      let job=null;
-      // Keep safety stops first, then due goals and owner-facing work. Book turns
-      // use the remaining browser capacity; optional tab cleanup drains last.
-      const goals=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+      const claimed=this.#state.jobs.filter(job=>job.device_id===deviceId&&job.status==='claimed');
+      const cancelledJobIds=batchMode?knownJobIds.filter(id=>{
+        const job=this.#state.jobs.find(candidate=>candidate.id===id&&candidate.device_id===deviceId);
+        return job?.local_batch===true&&job.status==='expired'&&job.goal_window_cancelled===true;
+      }):[];
+      const blocking=claimed.find(job=>!job.local_batch);
+      if(blocking||claimed.length&&!batchMode) {
+        const blocker=blocking||claimed[0];
+        return withDecision?{job:null,jobs:[],reason:'device_has_claimed_job',
+          blocking_job_id:blocker.id,queued_count:queuedBefore,cancelled_job_ids:cancelledJobIds}:null;
+      }
+      // A new batch-aware worker supplies its durable IDs so only jobs lost
+      // between Relay claim and Chrome storage are replayed. Legacy polls stay exclusive.
+      const jobs=batchMode?claimed.filter(job=>job.local_batch&&!known.has(job.id))
+        .sort((a,b)=>Date.parse(a.claimed_at||a.created_at)-Date.parse(b.claimed_at||b.created_at))
+        .slice(0,batchSize).map(job=>this.#browserJob(job)):[];
+      const dueScheduled=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        Number.isFinite(Date.parse(candidate.scheduled_at||''))&&Date.parse(candidate.scheduled_at)<=now)
+        .sort((a,b)=>Date.parse(a.scheduled_at)-Date.parse(b.scheduled_at));
+      const futureScheduled=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        Number.isFinite(Date.parse(candidate.scheduled_at||''))&&Date.parse(candidate.scheduled_at)>now)
+        .sort((a,b)=>Date.parse(a.scheduled_at)-Date.parse(b.scheduled_at));
+      const goals=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&!candidate.scheduled_at&&
         candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id);
-      const foreground=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-        !candidate.book_task_id&&candidate.action!=='close'&&
-        !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id));
+      const foreground=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&!candidate.scheduled_at&&
+        !candidate.book_task_id&&!(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id));
       const queued=[
+        // Due schedules jump the line. Immediate foreground and book work then
+        // drains normally. Future schedules are preloaded only into leftover
+        // batch capacity so they can never starve currently runnable work.
+        ...dueScheduled,
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
         ...goals,
         ...foreground,
-        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&!candidate.scheduled_at&&
           candidate.book_task_id&&['start','continue'].includes(candidate.action)),
-        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='close'),
+        ...(batchMode?futureScheduled:[]),
       ];
       for(const candidate of queued) {
+        if(jobs.length>=batchSize)break;
         const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;
         const mayakStart=candidate.action==='start'&&!candidate.book_task_id;
         if(mayakStart&&candidate.device_id!=='desktop') {
-          if(deviceId==='desktop') {
-            candidate.device_id='desktop';
-            delete candidate.shared_dispatch;
-            changed=true;
-          } else continue;
+          if(deviceId==='desktop') {candidate.device_id='desktop';delete candidate.shared_dispatch;changed=true;}
+          else continue;
         }
         const shared=!goalStart&&candidate.shared_dispatch===true&&
           !!candidate.book_task_id&&['start','continue'].includes(candidate.action);
@@ -1906,9 +1918,6 @@ export class FileQueue {
           this.#bookPaused(candidate.book_task_id,now))continue;
         if(shared&&candidate.book_task_id) {
           const slots=this.deviceSettings[deviceId]?.book_slots||0;
-          // Count only tasks admitted to the bounded activeBooks cohort.
-          // The durable registry also contains overflow waiters; counting all
-          // active rows here can deadlock every shared start at capacity.
           const assigned=this.activeBooks().filter(book=>
             book.device_id===deviceId&&book.book_task_id!==candidate.book_task_id).length;
           if(!slots||assigned>=slots)continue;
@@ -1924,45 +1933,27 @@ export class FileQueue {
             candidate.status='expired';candidate.message='Book Stop no longer applicable';changed=true;continue;
           }
         }
-        job=candidate;break;
+        if(goalStart) delete candidate.shared_dispatch;
+        else if(candidate.shared_dispatch) {
+          candidate.device_id=deviceId;delete candidate.shared_dispatch;
+          if(candidate.book_task_id) {
+            const task=this.#state.book_tasks.find(item=>item.id===candidate.book_task_id);
+            if(task&&task.state==='active'&&task.job_id===candidate.id&&task.index===candidate.book_index)
+              task.device_id=deviceId;
+          }
+        }
+        if(candidate.book_task_id&&candidate.action==='continue'&&!candidate.delivery_action) {
+          candidate.delivery_action='start';candidate.previous_chat_url=candidate.chat_url;
+        }
+        candidate.status='claimed';candidate.claimed_at=iso(now);
+        if(batchMode)candidate.local_batch=true;
+        jobs.push(this.#browserJob(candidate));changed=true;
       }
       if(changed)await this.#save();
-      if(!job)return withDecision?{job:null,reason:queuedBefore?'no_eligible_job':'queue_empty',queued_count:queuedBefore}:null;
-      const goalStart=job.action==='start'&&!!job.goal_id&&!!job.goal_lane_id;
-      if(goalStart) {
-        // Goal starts keep their configured, authenticated profile; only queue priority changes.
-        // Strip a legacy shared marker so an already queued window cannot drift to another device.
-        delete job.shared_dispatch;
-      } else if(job.shared_dispatch) {
-        // The first ready poller to claim an independent non-goal start owns its new chat.
-        // Follow-ups remain pinned to this actual device after the claim.
-        job.device_id=deviceId;
-        delete job.shared_dispatch;
-        if(job.book_task_id) {
-          const task=this.#state.book_tasks.find(item=>item.id===job.book_task_id);
-          if(task&&task.state==='active'&&task.job_id===job.id&&task.index===job.book_index)
-            task.device_id=deviceId;
-        }
-      }
-      // Old persisted book continuations must not reopen an exhausted conversation.
-      // Promote only an as-yet-unclaimed queue entry; ordinary chat continues are untouched.
-      if(job.book_task_id&&job.action==='continue'&&!job.delivery_action) {
-        job.delivery_action='start';
-        job.previous_chat_url=job.chat_url;
-      }
-      job.status='claimed';
-      job.claimed_at=new Date(this.now()).toISOString();
-      await this.#save();
-      const sends=job.action==='start'||job.action==='continue';
-      const effectivePrompt=(job.handoff_prefix||'')+(job.prompt||'');
-      const claimedJob={...job,action:job.delivery_action||job.action,
-        ...(job.book_task_id?{slack_thread_url:null}:{}), // Book completion is posted once by relay, not by each ChatGPT turn.
-        chat_url:job.delivery_action==='start'?null:job.chat_url,
-        request_id:undefined,prompt:sends?effectivePrompt+callbackFooter(job.id)+(job.book_task_id?BOOK_FOOTER:''):job.prompt,
-        mention:sends?APP_NAME:undefined,
-        own_text:sends?effectivePrompt:undefined,
-        ...(job.action==='reconcile'?{verify_job_id:job.reconcile_of}:{} )}; // Browser sees one new-chat send, never the old tab
-      return withDecision?{job:claimedJob,reason:'job_claimed'}:claimedJob;
+      const response={job:jobs[0]||null,jobs,reason:jobs.length?'job_claimed':
+        queuedBefore?'no_eligible_job':'queue_empty',queued_count:queuedBefore,
+        cancelled_job_ids:cancelledJobIds};
+      return withDecision?response:response.job;
     });
   }
   async report(deviceId,data) {
@@ -1973,14 +1964,13 @@ export class FileQueue {
       if(!job)throw Error('Unknown job');
       if(data.status==='opened' && job.action!=='open')throw Error('Only open jobs can report opened');
       if(data.status==='read' && !['read','reconcile','book_stop'].includes(job.action))throw Error('Only read jobs (or reconciliation) can report read');
-      if(data.status==='closed' && job.action!=='close')throw Error('Only close jobs can report closed');
       if(data.status==='refreshed' && job.action!=='refresh_tools')throw Error('Only refresh_tools jobs can report refreshed');
       if(data.status==='stopped'&&job.action!=='book_stop')throw Error('Only book_stop jobs can report stopped');
       if(job.action==='book_stop'&&['stopped','read'].includes(data.status)&&
           (canonicalChatUrl(data.chat_url)!==job.chat_url||
             data.status==='read'&&data.execution_evidence!=='page_completed'))
         throw Error('Book Stop requires matching conversation and completion proof');
-      if(['open','read','close','refresh_tools','book_stop'].includes(job.action)&&data.status==='sent')throw Error('Open and read jobs can never report sent');
+      if(['open','read','refresh_tools','book_stop'].includes(job.action)&&data.status==='sent')throw Error('Open and read jobs can never report sent');
       // A late real report replaces the status given on timeout: it is more accurate.
       if(job.status!=='claimed' && !job.timed_out) {
         if(job.status===data.status) {
@@ -2040,6 +2030,7 @@ export class FileQueue {
         job.last_user_text=typeof data.last_user_text==='string'?data.last_user_text.slice(0,2000):null;
       }
       job.reported_at=new Date(this.now()).toISOString();
+      if(job.status==='sent')this.#goalWindowDelivered(job,job.reported_at);
       if(job.action==='book_stop'&&job.status==='read'&&data.execution_evidence==='page_completed') {
         const source=this.#state.jobs.find(j=>j.id===job.after_job_id);
         if(source&&!MODEL_FINAL.includes(source.model_status)&&!source.page_completed_at) {
@@ -2067,6 +2058,7 @@ export class FileQueue {
           source.message='Delivery confirmed by read-only browser reconciliation ('+data.evidence_kind+')';
           source.result_chat_url=url;
           this.#markDelivered(source); // once, on the original job only
+          this.#goalWindowDelivered(source,source.reported_at);
           this.#recordChat(url,deviceId,source.id,'sent');
         }
         // A user turn bearing THIS job marker, followed by a completed assistant
