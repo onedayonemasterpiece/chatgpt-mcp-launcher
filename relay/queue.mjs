@@ -1873,11 +1873,14 @@ export class FileQueue {
       let job=null;
       // Keep safety stops first, then due goals and owner-facing work. Book turns
       // use the remaining browser capacity; optional tab cleanup drains last.
+      const goals=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id);
       const foreground=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-        !candidate.book_task_id&&candidate.action!=='close');
-      foreground.sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0));
+        !candidate.book_task_id&&candidate.action!=='close'&&
+        !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id));
       const queued=[
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
+        ...goals,
         ...foreground,
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
           candidate.book_task_id&&['start','continue'].includes(candidate.action)),
