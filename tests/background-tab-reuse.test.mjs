@@ -11,7 +11,7 @@ const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
 function fixture(openTabs=[],opts={}) {
-  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[]};
+  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],backgroundTimeouts:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[]};
   const state=opts.state||{}, deadlines=new Map();
   let releaseScript;
   const tabs=new Map(openTabs.map(t=>[t.id,{status:'complete',windowId:1,...t}]));
@@ -109,8 +109,17 @@ function fixture(openTabs=[],opts={}) {
   const random=Object.create(Math);
   if(opts.random!==undefined) random.random=()=>opts.random;
   const sandbox={chrome,URL,Date,Number,Math:random,AbortController,
-    setTimeout:(cb,ms)=>{calls.delays.push(ms);if(ms===5000||ms===180000||ms===900000){const id={};deadlines.set(id,cb);return id;}Promise.resolve().then(cb);return 1;},
-    clearTimeout:id=>deadlines.delete(id),fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
+    setTimeout:(cb,ms)=>{
+      // The worker's fire-and-forget browser snapshot has its own 4s safety
+      // timer. Keep it separate from user-visible navigation/driver waits;
+      // the tabs.query fixture resolves immediately in this test harness.
+      if(ms===4000){calls.backgroundTimeouts.push(ms);return {backgroundTimeout:true};}
+      calls.delays.push(ms);
+      if(ms===5000||ms===180000||ms===900000){const id={};deadlines.set(id,cb);return id;}
+      Promise.resolve().then(cb);return 1;
+    },
+    clearTimeout:id=>{if(id?.backgroundTimeout)return;deadlines.delete(id);},
+    fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
   return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,openChatTab:sandbox.openChatTab,
     calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.([]),
@@ -131,7 +140,7 @@ for(const action of ['read','reconcile','start','continue']) for(const hangAt of
     });
     f.sandbox.runningVersion=async()=>({update_state:'current'});
     const pending=f.sandbox.poll();
-    for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await Promise.resolve();
+    for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.calls.injections.length,hangAt);
     assert.equal((await f.sandbox.poll()).busy,true);
     assert.equal(reports.filter(r=>r.type==='heartbeat').length,2,'existing alarm heartbeats during a long read');
@@ -161,7 +170,7 @@ test('read-only deadline identifies the outstanding Chrome operation',async()=>{
     }]});
     const pending=f.sandbox.runDriver('page-driver.js',{id:21,url:CHAT},
       {action:'read',chat_url:CHAT});
-    for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await Promise.resolve();
+    for(let i=0;i<100 && f.calls.injections.length<hangAt;i++) await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.calls.injections.length,hangAt);
     f.fireDeadline();
     await assert.rejects(pending,error=>{
@@ -177,7 +186,7 @@ test('all Chrome calls are bounded; send timeouts preserve unknown delivery and 
   for(const action of ['probe','start','continue']) {
     const f=fixture([{id:21,url:CHAT}],{hangAt:1});
     const pending=f.sandbox.runDriver('page-driver.js',{id:21},{action,chat_url:CHAT});
-    await Promise.resolve();
+    await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.deadlines.size,1);
     assert.ok(f.calls.delays.includes(action==='probe'?180000:900000));
     f.fireDeadline();
@@ -283,10 +292,12 @@ test('start and continue wait a varied few seconds after opening or focusing a c
     const f=fixture([{id:21,url:CHAT}],{random});
     await f.execute({action:'continue',chat_url:CHAT,prompt:'Continue'});
     assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[expected]);
+    assert.deepEqual(f.calls.backgroundTimeouts,[4000],'the read-only snapshot deadline is background-only');
   }
   const f=fixture([],{random:0.5});
   await f.execute({action:'start',prompt:'New conversation'});
   assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[2500]);
+  assert.deepEqual(f.calls.backgroundTimeouts,[4000],'snapshot timeout is not a task wait');
 });
 
 test('open-only reuses existing conversation and never touches composer or Send button',async()=>{
@@ -360,6 +371,7 @@ test('start tries one fresh tab when a reused New chat develops a draft after pr
   assert.equal(f.calls.created[0].url,HOME);
   assert.deepEqual(f.calls.injections,[32,32,32,32,100,100]);
   assert.deepEqual(f.calls.delays.filter(ms=>ms<180000),[5000,2500,2500]);
+  assert.deepEqual(f.calls.backgroundTimeouts,[4000],'snapshot timeout does not block the new-chat path');
 });
 
 test('start probes only the newest home tab and creates fresh when it is unsafe',async()=>{

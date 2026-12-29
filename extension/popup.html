@@ -22,6 +22,10 @@ h1{font-size:17px;margin:0 0 6px}p{margin:0 0 14px;color:#56616b}label{display:b
   <button id="enableTabGroups" style="margin-top:6px" hidden>Включить группы вкладок</button>
   <a id="updateNow" class="update-button" role="button" href="chatgpt-mcp-update://check">Проверить и установить обновления</a>
   <button id="refresh" style="margin-top:8px">Обновить сведения</button>
+  <div style="margin-top:12px;padding-top:10px;border-top:1px solid #d4dadd">
+    <button id="exportLog" class="primary">Скачать журнал (.jsonl)</button>
+    <div id="logInfo" class="small" style="margin-top:5px">Журнал хранится локально в профиле Chrome</div>
+  </div>
 </section>
 <div class="small" style="margin-top:10px">Версия передаётся на сервер даже при выключенном приёме команд. Ответ ChatGPT читается только по явному запросу chatgpt_read_reply.</div>
 <script src="popup.js"></script></body></html>

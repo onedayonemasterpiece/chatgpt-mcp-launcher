@@ -14,13 +14,19 @@ test('tabGroups remains optional so an update never disables an older installed 
 
 test('popup requests Chrome match-pattern without port, preserves exact fetch origin',async()=>{
  const elements=new Map();
- for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','tabGroupPermission','enableTabGroups','updateNow']){
+ for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','tabGroupPermission','enableTabGroups','updateNow','exportLog','logInfo']){
    elements.set(id,{value:'',checked:false,disabled:false,textContent:'',handlers:{},
      addEventListener(event,fn){this.handlers[event]=fn;}});
  }
  const popup=id=>elements.get(id);
  const config={};
  const requests=[];
+ let exportedBlob=null,downloadedName=null,downloadClicked=false;
+ class TestURL extends URL {
+   static createObjectURL(blob){exportedBlob=blob;return 'blob:launcher-log';}
+   static revokeObjectURL(){}
+ }
+ const link={href:'',download:'',click(){downloadClicked=true;downloadedName=this.download;},remove(){}};
  const permissionRequests=[];
  let tabGroupsGranted=false;
  let manualUpdater={state:'current',checked_at:'2026-10-21T13:00:00Z',check_id:'a'.repeat(32),trigger:'scheduled'};
@@ -36,6 +42,10 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
      contains:async(req)=>req.permissions?.includes('tabGroups')?tabGroupsGranted:false,
    },
    runtime:{sendMessage:async(msg)=>{
+     if(msg.type==='GET_TELEMETRY_EXPORT') return {
+       schema_version:1,device_id:'desktop',event_count:2,dropped_events:1,pending_uploads:1,
+       events:[{event:'worker_boot',sequence:1},{event:'poll_response',sequence:2}],
+     };
      if(msg.type==='GET_UPDATE_STATUS') return manualUpdater;
      if(msg.type==='GET_VERSION') return {
        active_revision:runningRevision,installed_revision:installedRevision,
@@ -48,7 +58,8 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
      return {ok:true};
    }},
  };
- runInNewContext(src,{chrome,document:{getElementById:popup},URL,console,
+ runInNewContext(src,{chrome,document:{getElementById:popup,createElement:()=>link,body:{appendChild:()=>{}}},
+   URL:TestURL,Blob,console,setTimeout:fn=>{fn();return 1;},
    setInterval:fn=>{callbacks.push(fn);return callbacks.length;},clearInterval:()=>{}});
  popup('url').value='http://127.0.0.1:8177';
  popup('device').value='desktop';
@@ -89,4 +100,19 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
  await popup('refresh').handlers.click();
  assert.match(popup('updateStatus').textContent,/Файлы обновлены, но Chrome ещё исполняет предыдущую версию/);
  assert.match(popup('integrity').textContent,/ожидается активация/);
+
+ assert.equal(typeof popup('exportLog').handlers.click,'function','popup exposes the local log download');
+ await popup('exportLog').handlers.click();
+ assert.ok(downloadClicked);
+ assert.match(downloadedName,/^chatgpt-launcher-desktop-.*\.jsonl$/);
+ assert.ok(exportedBlob);
+ assert.equal(exportedBlob.type,'application/x-ndjson;charset=utf-8');
+ const lines=(await exportedBlob.text()).trimEnd().split('\n');
+ assert.equal(lines.length,3,'export is one metadata line followed by one line per event');
+ assert.equal(JSON.parse(lines[0]).record_type,'launcher_log_export');
+ assert.equal(JSON.parse(lines[1]).event,'worker_boot');
+ assert.equal(JSON.parse(lines[2]).event,'poll_response');
+ assert.match(popup('logInfo').textContent,/Событий: 2/);
+ assert.match(popup('status').textContent,/Журнал выгружен в JSONL/);
+ assert.equal(popup('exportLog').disabled,false);
 });

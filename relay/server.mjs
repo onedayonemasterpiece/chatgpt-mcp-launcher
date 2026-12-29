@@ -243,7 +243,8 @@ function slackBookNotifierFromEnv() {
 }
 
 export async function makeRelay({file, mcpToken, devices, sender=webhookSender(), queueOptions={}, deliveryMs=1000, tickMs=60_000,
-  bookActivityReader=bookActivityReaderFromEnv(),bookNotifier=slackBookNotifierFromEnv()}) {
+  bookActivityReader=bookActivityReaderFromEnv(),bookNotifier=slackBookNotifierFromEnv(),
+  telemetryLogger=event=>console.log(JSON.stringify(event))}) {
   if (typeof mcpToken !== 'string' || mcpToken.length < 24) throw new Error('MCP token must have >= 24 characters');
   if (!devices || Object.keys(devices).length===0 || Object.values(devices).some(value=>{
     const secret=deviceToken(value);
@@ -251,6 +252,34 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
   })) throw new Error('Configure device token(s) (>= 24 characters)');
   const queue = new FileQueue(file, devices, {seal:sealer(mcpToken),...queueOptions});
   await queue.initialize();
+  const emitTelemetry=event=>{
+    try {telemetryLogger({at:new Date().toISOString(),...event});}
+    catch(err) {console.error('launcher telemetry logger',err?.name||'Error');}
+  };
+  const telemetryFields=new Set(['sequence','job_id','action','stage','phase','reason','outcome','duration_ms','elapsed_ms',
+    'http_status','error_name','api','poll_id','claimed_job_id','pending_report','storage_failures',
+    'commands_enabled','update_state','tab_id','tab_status','window_id','group_id','url_class','change',
+    'tab_count','chatgpt_tab_count','loading_tab_count','active_tab_count','chat_home_count',
+    'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
+    'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
+    'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing']);
+  const safeTelemetry=(raw,deviceId)=>{
+    if(!raw||typeof raw!=='object'||Array.isArray(raw)||
+      typeof raw.event!=='string'||!/^[a-z][a-z0-9_]{0,47}$/.test(raw.event))return null;
+    const event={event:'extension_telemetry',device_id:deviceId,
+      telemetry_event:raw.event,
+      event_id:typeof raw.event_id==='string'&&/^[a-f0-9-]{36}$/i.test(raw.event_id)?raw.event_id:undefined,
+      worker_id:typeof raw.worker_id==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(raw.worker_id)?raw.worker_id:undefined,
+      worker_loaded_at:typeof raw.worker_loaded_at==='string'&&Number.isFinite(Date.parse(raw.worker_loaded_at))?raw.worker_loaded_at:undefined,
+      extension_revision:typeof raw.revision==='string'&&/^[a-f0-9]{40}$/.test(raw.revision)?raw.revision:undefined,
+      occurred_at:typeof raw.at==='string'&&Number.isFinite(Date.parse(raw.at))?raw.at:undefined};
+    for(const [key,value] of Object.entries(raw)) {
+      if(!telemetryFields.has(key))continue;
+      if(typeof value==='boolean'||(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=86_400_000))event[key]=value;
+      else if(typeof value==='string'&&value.length<=128&&/^[A-Za-z0-9._:-]+$/.test(value))event[key]=value;
+    }
+    return event;
+  };
   const defaultDevice=Object.hasOwn(devices,'desktop')?'desktop':Object.keys(devices)[0];
   const selectDevice=(args={})=>{
     const requested=args.launcher??args.device_id??defaultDevice;
@@ -466,25 +495,53 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
         }
         queue.observeDevice(deviceId,req.headers['x-launcher-revision']);
         if (url.pathname==='/device/poll' && req.method==='GET') {
-          // Fail closed: old/unverified Chrome workers can report their heartbeat
-          // but cannot claim work until they prove a loaded & matching build
-          // during the current relay process lifetime.
+          const pollStarted=Date.now();
+          // Fail closed: record the exact guard which prevents this worker from claiming.
           const status=queue.deviceStatus(deviceId);
-          const verified=status.heartbeat_current_session &&
-            status.commands_enabled===true && status.active_revision &&
-            status.installed_revision===status.active_revision &&
-            req.headers['x-launcher-revision']===status.active_revision &&
-            status.runtime_integrity==='ok';
-          return send(res,200,{job:verified ? await queue.claim(deviceId) : null});
+          const verificationReason=!status.heartbeat_current_session?'heartbeat_not_current_session':
+            status.commands_enabled!==true?'commands_disabled':
+            !status.active_revision?'active_revision_missing':
+            status.installed_revision!==status.active_revision?'installed_revision_mismatch':
+            req.headers['x-launcher-revision']!==status.active_revision?'request_revision_mismatch':
+            status.runtime_integrity!=='ok'?'runtime_integrity_not_ok':null;
+          const verified=verificationReason===null;
+          const decision=verified?await queue.claim(deviceId,{withDecision:true}):
+            {job:null,reason:verificationReason||'device_not_verified'};
+          emitTelemetry({event:'device_poll',device_id:deviceId,elapsed_ms:Date.now()-pollStarted,
+            poll_id:typeof req.headers['x-launcher-poll-id']==='string'&&/^[a-f0-9-]{36}$/i.test(req.headers['x-launcher-poll-id'])?req.headers['x-launcher-poll-id']:undefined,
+            worker_id:typeof req.headers['x-launcher-worker-id']==='string'&&/^[A-Za-z0-9._:-]{1,80}$/.test(req.headers['x-launcher-worker-id'])?req.headers['x-launcher-worker-id']:undefined,
+            verified,revision_match:!!status.active_revision&&req.headers['x-launcher-revision']===status.active_revision,
+            heartbeat_current_session:status.heartbeat_current_session,commands_enabled:status.commands_enabled,
+            runtime_integrity:status.runtime_integrity,reason:decision.reason,
+            blocking_job_id:decision.blocking_job_id,job_id:decision.job?.id,queued_count:decision.queued_count});
+          return send(res,200,{job:decision.job});
         }
         if (url.pathname==='/device/report' && req.method==='POST') {
           const data = await readJson(req,256*1024); // room for a reply of up to 20,000 characters
           if(data?.type==='heartbeat') {
-            const status=await queue.observeHeartbeat(deviceId,data,req.headers['x-launcher-revision']);
+            const heartbeat={...data};
+            const telemetryEvents=Array.isArray(heartbeat.telemetry_events)?heartbeat.telemetry_events.slice(0,100):[];
+            delete heartbeat.telemetry_events;
+            const status=await queue.observeHeartbeat(deviceId,heartbeat,req.headers['x-launcher-revision']);
+            let telemetryAccepted=0;
+            for(const raw of telemetryEvents) {
+              const event=safeTelemetry(raw,deviceId);
+              if(!event)continue;
+              emitTelemetry(event);telemetryAccepted++;
+            }
+            if(telemetryEvents.length)emitTelemetry({event:'extension_telemetry_batch',device_id:deviceId,
+              accepted:telemetryAccepted,received:telemetryEvents.length});
+            emitTelemetry({event:'device_heartbeat',device_id:deviceId,commands_enabled:status.commands_enabled,
+              telemetry_received:telemetryEvents.length,telemetry_accepted:telemetryAccepted,
+              revision_match:status.active_revision===req.headers['x-launcher-revision'],runtime_integrity:status.runtime_integrity});
             return send(res,200,{ok:true,reported_revision:status.active_revision,commands_enabled:status.commands_enabled,
-              device_name:status.name,book_slots:status.book_slots});
+              device_name:status.name,book_slots:status.book_slots,telemetry_accepted:telemetryAccepted});
           }
-          return send(res,200,{job:await queue.report(deviceId,data)});
+          const reportStarted=Date.now();
+          const result=await queue.report(deviceId,data);
+          emitTelemetry({event:'device_job_report',device_id:deviceId,job_id:data.job_id,
+            outcome:data.status,duration_ms:Date.now()-reportStarted});
+          return send(res,200,{job:result});
         }
         return send(res,405,{error:'Method not allowed'});
       }

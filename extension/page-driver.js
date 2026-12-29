@@ -1,6 +1,33 @@
 /* Runs only inside chatgpt.com in Chrome's isolated extension world. No output scraping. */
 (() => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function reportPageStage(job,stage,phase,extra={}) {
+    try {
+      const send=globalThis.chrome?.runtime?.sendMessage;
+      if(typeof send==='function') {
+        const pending=send({type:'TRACE_STAGE',job_id:job?.id,action:job?.action,stage,phase,...extra});
+        if(pending&&typeof pending.catch==='function')pending.catch(()=>{});
+      }
+    } catch { /* Telemetry must never change browser delivery behavior. */ }
+  }
+  async function pageStage(job,stage,operation) {
+    const started=Date.now();
+    await reportPageStage(job,stage,'start');
+    try {
+      const result=await operation();
+      const outcome=result&&typeof result==='object' ?
+        typeof result.status==='string'?result.status :
+        typeof result.ok==='boolean'?(result.ok?'ok':'blocked') :
+        result.blocked?'blocked' : result.button?'send_button' :
+        result.enter?'enter' : result===null?'not_found':'completed' :
+        result===null?'not_found':typeof result==='boolean'?(result?'true':'false'):'completed';
+      await reportPageStage(job,stage,'end',{duration_ms:Date.now()-started,outcome});
+      return result;
+    } catch(err) {
+      await reportPageStage(job,stage,'error',{duration_ms:Date.now()-started,error_name:err?.name||'Error'});
+      throw err;
+    }
+  }
   const normal = s => (s || '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
   const names = {
     medium: ['medium', 'средний', 'среднее'],
@@ -477,7 +504,7 @@
     if(job.action==='continue'&&conversationUnavailable())
       return {status:'blocked',message:'ChatGPT conversation unavailable; nothing was sent'};
     const before=window.location.href;
-    const input=await waitForComposer();
+    const input=await pageStage(job,'wait_composer',()=>waitForComposer());
     if (!input) return {status:'blocked',message:'ChatGPT composer unavailable after 90 seconds (login/challenge/loading/ambiguous field)'};
     if (draftText(input).trim()) {
       if(job.action==='start') {
@@ -496,24 +523,27 @@
     // Never reload or interrupt: if ChatGPT is still answering here, wait for it.
     // A page stuck on "connection lost, waiting for the full answer" never ends:
     // give up after 90 s; the relay then starts the prompt in a new chat.
-    for (let i=0;i<180 && replyInProgress();i++) await sleep(500);
-    if (replyInProgress()) return {status:'blocked',reason:'answering',message:'ChatGPT was still answering in this conversation after 90 seconds; nothing was sent'};
+    const stillAnswering=await pageStage(job,'wait_existing_reply',async()=>{
+      for(let i=0;i<180&&replyInProgress();i++)await sleep(500);
+      return replyInProgress();
+    });
+    if (stillAnswering) return {status:'blocked',reason:'answering',message:'ChatGPT was still answering in this conversation after 90 seconds; nothing was sent'};
     // A launch matters more than the effort level: ChatGPT keeps the last
     // selected level, so a picker that cannot be verified never blocks the send.
-    const effortResult=await setEffort(job.effort || 'auto');
+    const effortResult=await pageStage(job,'set_effort',()=>setEffort(job.effort || 'auto'));
     const effortNote=effortResult.ok ? '' : ` Effort left unchanged: ${effortResult.message}.`;
-    const ready=await waitForComposer();
+    const ready=await pageStage(job,'recheck_composer',()=>waitForComposer());
     if (!ready) return {status:'blocked',message:'Composer changed or disappeared before prompt insertion'};
     if (draftText(ready).trim()) {
       if (job.action!=='start' || !clearComposer(ready)) {
         return {status:'blocked',reason:'draft',message:'Composer changed or contains a draft'};
       }
     }
-    const insertion=await insertPrompt(ready,job.prompt);
+    const insertion=await pageStage(job,'insert_prompt',()=>insertPrompt(ready,job.prompt));
     if (!insertion.ok) return {status:'blocked',message:insertion.message};
     let mentionNote='';
     if (typeof job.mention==='string' && /^[\p{L}\p{N} ._-]{1,60}$/u.test(job.mention)) {
-      await addMention(ready,job.mention);
+      await pageStage(job,'add_app_mention',()=>addMention(ready,job.mention));
       // A launch matters more than the mention: if it landed anywhere but after
       // the prompt, start over with the prompt alone (live job, 22 Oct 07:42 UTC).
       if (!promptFirst(draftText(ready),job.prompt)) {
@@ -523,17 +553,19 @@
         mentionNote=' App mention skipped (it landed in the wrong place).';
       }
     }
-    const reasoningResult=await enableReasoning(ready,job.prompt);
+    const reasoningResult=await pageStage(job,'enable_reasoning',()=>enableReasoning(ready,job.prompt));
     if(!reasoningResult.ok) {
       return {status:'blocked',message:reasoningResult.message+'; task was not sent'};
     }
     const reasoningNote=reasoningResult.missing ? ' Reasoning control was not found in this composer.' :
       reasoningResult.alreadyEnabled ? ' Reasoning mode was already enabled.' :
       ' Reasoning mode enabled and verified.';
-    const submit=await waitForSend(ready,job.prompt);
+    const submit=await pageStage(job,'wait_send_control',()=>waitForSend(ready,job.prompt));
     if(submit.blocked) return {status:'blocked',message:submit.blocked+'; draft left for manual review'};
     if(expired())return expiryResult();
     let method;
+    const submitStarted=Date.now();
+    await reportPageStage(job,'submit_prompt','start');
     try {
       if(submit.button) {
         // Click only the unique composer Send button, once.
@@ -560,14 +592,19 @@
           }
         }
       } else {
+        await reportPageStage(job,'submit_prompt','end',{duration_ms:Date.now()-submitStarted,reason:'no_safe_submission_path'});
         return {status:'blocked',message:'No safe native submission path'};
       }
+      await reportPageStage(job,'submit_prompt','end',{duration_ms:Date.now()-submitStarted,reason:method==='Send button'?'send_button':method==='Enter'?'enter':'send_button_after_enter'});
     } catch(err) {
+      await reportPageStage(job,'submit_prompt','error',{duration_ms:Date.now()-submitStarted,error_name:err?.name||'Error'});
       return {status:'needs_review',message:'Submission attempt threw an error; do not retry automatically: '+String(err?.message||err).slice(0,100)};
     }
     // After submitting, an ambiguous UI outcome must NOT cause another submit.
     // A new chat can take a while to get its /c/ address: wait up to 60 seconds.
     let seen=null,stable=0;
+    const verifyStarted=Date.now();
+    await reportPageStage(job,'verify_delivery','start');
     for(let i=0;i<150;i++) {
       await sleep(400);
       // The address of a new chat changes a few times; report it only once it
@@ -576,13 +613,18 @@
       stable=url && url===seen ? stable+1 : 0;
       seen=url;
       if(job.action==='start' && url && stable>=5) {
+        await reportPageStage(job,'verify_delivery','end',{duration_ms:Date.now()-verifyStarted,reason:'sent'});
         return {status:'sent',chat_url:url,message:`New chat created via ${method}.`+effortNote+mentionNote+reasoningNote};
       }
       if(job.action==='continue' && isConversationUrl(window.location.href)) {
         const now=composer();
-        if (now && !draftText(now).trim()) return {status:'sent',chat_url:chatUrl(),message:`Composer cleared after ${method}.`+effortNote+mentionNote+reasoningNote};
+        if (now && !draftText(now).trim()) {
+          await reportPageStage(job,'verify_delivery','end',{duration_ms:Date.now()-verifyStarted,reason:'sent'});
+          return {status:'sent',chat_url:chatUrl(),message:`Composer cleared after ${method}.`+effortNote+mentionNote+reasoningNote};
+        }
       }
     }
+    await reportPageStage(job,'verify_delivery','end',{duration_ms:Date.now()-verifyStarted,reason:'needs_review'});
     return {status:'needs_review',chat_url:chatUrl(),
       message:`Submitted via ${method}, but delivery was not verified (previous URL: ${before}). Do not retry automatically.`+effortNote+mentionNote+reasoningNote};
   }
@@ -720,11 +762,11 @@
         busy ? 'ChatGPT is still writing this reply; read again later' : 'Last ChatGPT reply read'};
   }
   globalThis.chatGPTLauncherRun = run;
-  globalThis.chatGPTLauncherRead = read;
-  globalThis.chatGPTLauncherReconcile = reconcile;
-  globalThis.chatGPTLauncherStopBook = stopBook;
-  globalThis.chatGPTLauncherProbe = () => {
+  globalThis.chatGPTLauncherRead = job=>pageStage(job,'read_reply',()=>read(job));
+  globalThis.chatGPTLauncherReconcile = job=>pageStage(job,'reconcile_delivery',()=>reconcile(job));
+  globalThis.chatGPTLauncherStopBook = job=>pageStage(job,'book_stop',()=>stopBook(job));
+  globalThis.chatGPTLauncherProbe = job=>pageStage(job,'probe_tab',()=>{
     const el=composer();
     return {draft:!!(el && draftText(el).trim()),answering:replyInProgress()};
-  };
+  });
 })();

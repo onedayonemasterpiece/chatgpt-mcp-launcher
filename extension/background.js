@@ -9,7 +9,193 @@ const VALID_SHA256=/^[a-f0-9]{64}$/;
 const ALARM = 'chatgpt-mcp-launcher-poll';
 const REVISION_ALARM = 'chatgpt-mcp-launcher-revision';
 let polling = false;
-const api = {get: keys=>chrome.storage.local.get(keys),set: value=>chrome.storage.local.set(value)};
+const api = {get: keys=>chrome.storage.local.get(keys),set: value=>chrome.storage.local.set(value),
+  remove:keys=>chrome.storage.local.remove(keys)};
+const TELEMETRY_PREFIX='launcherTelemetryEvent:';
+const TELEMETRY_SEQUENCE_KEY='launcherTelemetrySequence';
+const TELEMETRY_ACK_KEY='launcherTelemetryAcknowledged';
+const TELEMETRY_DROPPED_KEY='launcherTelemetryDropped';
+const TELEMETRY_LIMIT=10000;
+const WORKER_ID=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const TELEMETRY_FIELDS=new Set(['job_id','action','stage','phase','reason','outcome','duration_ms','elapsed_ms',
+  'http_status','error_name','api','poll_id','claimed_job_id','pending_report','storage_failures',
+  'commands_enabled','update_state','tab_id','tab_status','window_id','group_id','url_class','change',
+  'tab_count','chatgpt_tab_count','loading_tab_count','active_tab_count','chat_home_count',
+  'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
+  'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
+  'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing']);
+let telemetryWrite=Promise.resolve();
+let telemetryStorageFailures=0;
+let telemetrySequence=0;
+let telemetryAcknowledged=0;
+let telemetryDropped=0;
+let activePoll=null;
+const telemetryReady=api.get([TELEMETRY_SEQUENCE_KEY,TELEMETRY_ACK_KEY,TELEMETRY_DROPPED_KEY]).then(saved=>{
+  telemetrySequence=Number(saved[TELEMETRY_SEQUENCE_KEY])||0;
+  telemetryAcknowledged=Number(saved[TELEMETRY_ACK_KEY])||0;
+  telemetryDropped=Number(saved[TELEMETRY_DROPPED_KEY])||0;
+}).catch(()=>{telemetryStorageFailures++;});
+const telemetryKey=sequence=>TELEMETRY_PREFIX+String(sequence).padStart(10,'0');
+async function readTelemetryBatch(limit=100) {
+  await telemetryWrite;
+  await telemetryReady;
+  const start=Math.max(telemetryAcknowledged+1,telemetrySequence-TELEMETRY_LIMIT+1,1);
+  const end=Math.min(telemetrySequence,start+Math.max(1,Math.min(100,limit))-1);
+  if(end<start)return {events:[],end_sequence:telemetryAcknowledged};
+  const keys=[];
+  for(let n=start;n<=end;n++)keys.push(telemetryKey(n));
+  const saved=await api.get(keys);
+  return {events:keys.map(key=>saved[key]).filter(Boolean),end_sequence:end};
+}
+async function readTelemetryExport() {
+  await telemetryWrite;
+  await telemetryReady;
+  const all=await api.get(null);
+  const keys=Object.keys(all).filter(key=>key.startsWith(TELEMETRY_PREFIX)).sort();
+  const events=keys.map(key=>all[key]).filter(event=>event&&typeof event==='object');
+  const {config}=await api.get('config');
+  return {schema_version:1,exported_at:new Date().toISOString(),device_id:config?.deviceId||'unknown',
+    extension_revision:BOOT_BUILD?.revision||null,worker_id:WORKER_ID,retention_limit:TELEMETRY_LIMIT,
+    event_count:events.length,dropped_events:telemetryDropped,acknowledged_sequence:telemetryAcknowledged,
+    latest_sequence:telemetrySequence,pending_uploads:Math.max(0,telemetrySequence-telemetryAcknowledged),
+    first_event_at:events[0]?.at||null,last_event_at:events.at(-1)?.at||null,events};
+}
+function recordTelemetry(name,fields={}) {
+  const event={event_id:globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    event:name,at:new Date().toISOString(),worker_id:WORKER_ID,worker_loaded_at:WORKER_LOADED_AT,
+    revision:BOOT_BUILD?.revision||null};
+  for(const [key,value] of Object.entries(fields)) {
+    if(!TELEMETRY_FIELDS.has(key))continue;
+    if(typeof value==='boolean'||(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=86_400_000))event[key]=value;
+    else if(typeof value==='string'&&value.length<=128&&/^[A-Za-z0-9._:-]+$/.test(value))event[key]=value;
+  }
+  telemetryWrite=telemetryWrite.then(async()=>{
+    await telemetryReady;
+    const sequence=telemetrySequence+1;
+    event.sequence=sequence;
+    await api.set({[telemetryKey(sequence)]:event,[TELEMETRY_SEQUENCE_KEY]:sequence});
+    telemetrySequence=sequence;
+    const expired=sequence-TELEMETRY_LIMIT;
+    if(expired>0) {
+      await api.remove(telemetryKey(expired));
+      telemetryDropped++;
+      await api.set({[TELEMETRY_DROPPED_KEY]:telemetryDropped});
+    }
+  }).catch(()=>{telemetryStorageFailures++;});
+  return telemetryWrite;
+}
+async function traceStage(stage,job,operation) {
+  const fields={job_id:job?.id,action:job?.action,stage};
+  const started=Date.now();
+  await recordTelemetry('stage_start',fields);
+  try {
+    const result=await operation();
+    await recordTelemetry('stage_end',{...fields,duration_ms:Date.now()-started});
+    return result;
+  } catch(err) {
+    const waiting=String(err?.message||'').match(/waiting for (selected context driver injection|main driver injection|selected context driver result|main driver result|context inspection \(main returned no message roles\)|tab error diagnostics)/i)?.[1];
+    const reason=waiting?.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+    await recordTelemetry('stage_error',{...fields,duration_ms:Date.now()-started,error_name:err?.name||'Error',reason});
+    throw err;
+  }
+}
+let browserSnapshotInProgress=false;
+function tabUrlClass(raw) {
+  try {
+    const url=new URL(raw);
+    if(url.origin!=='https://chatgpt.com')return 'other_origin';
+    if(url.pathname==='/')return 'chat_home';
+    if(/^\/(?:g\/[^/]+\/)?c\//i.test(url.pathname))return 'chat_conversation';
+    if(url.pathname.startsWith('/settings/'))return 'chat_settings';
+    return 'chatgpt_other';
+  } catch {return 'unknown';}
+}
+function tabEventFields(tab) {
+  return {
+    tab_id:Number.isInteger(tab?.id)?tab.id:undefined,
+    window_id:Number.isInteger(tab?.windowId)?tab.windowId:undefined,
+    group_id:Number.isInteger(tab?.groupId)?tab.groupId:undefined,
+    tab_status:['loading','complete'].includes(tab?.status)?tab.status:'unknown',
+    url_class:tabUrlClass(tab?.url),
+    active:typeof tab?.active==='boolean'?tab.active:undefined,
+  };
+}
+async function captureBrowserSnapshot(reason='poll_alarm') {
+  if(browserSnapshotInProgress) {
+    await recordTelemetry('browser_snapshot_skipped',{reason:'snapshot_already_running'});
+    return;
+  }
+  if(typeof chrome.tabs?.query!=='function')return;
+  browserSnapshotInProgress=true;
+  const started=Date.now();
+  let timer;
+  try {
+    const tabs=await Promise.race([chrome.tabs.query({}),new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error('tabs_query_timeout')),4000);
+    })]);
+    const chat=tabs.filter(tab=>tabUrlClass(tab.url).startsWith('chat'));
+    const grouped=tabs.filter(tab=>Number.isInteger(tab.groupId)&&tab.groupId>=0).length;
+    const windows=new Set(tabs.filter(tab=>Number.isInteger(tab.windowId)).map(tab=>tab.windowId));
+    const activeWindow=tabs.find(tab=>tab.active)?.windowId;
+    await recordTelemetry('browser_snapshot',{
+      reason,duration_ms:Date.now()-started,tab_count:tabs.length,chatgpt_tab_count:chat.length,
+      loading_tab_count:tabs.filter(tab=>tab.status==='loading').length,
+      active_tab_count:tabs.filter(tab=>tab.active).length,
+      chat_home_count:chat.filter(tab=>tabUrlClass(tab.url)==='chat_home').length,
+      chat_conversation_count:chat.filter(tab=>tabUrlClass(tab.url)==='chat_conversation').length,
+      chat_settings_count:chat.filter(tab=>tabUrlClass(tab.url)==='chat_settings').length,
+      other_tab_count:tabs.length-chat.length,window_count:windows.size,
+      grouped_tab_count:grouped,
+      active_window_tab_count:Number.isInteger(activeWindow)?tabs.filter(tab=>tab.windowId===activeWindow).length:0,
+    });
+  } catch(err) {
+    await recordTelemetry('browser_snapshot_error',{
+      reason,duration_ms:Date.now()-started,error_name:err?.name||'Error',
+    });
+  } finally {
+    clearTimeout(timer);
+    browserSnapshotInProgress=false;
+  }
+}
+function installBrowserActivityTelemetry() {
+  chrome.tabs?.onCreated?.addListener(tab=>{
+    void recordTelemetry('browser_tab_created',tabEventFields(tab));
+  });
+  chrome.tabs?.onUpdated?.addListener((tabId,changeInfo,tab)=>{
+    const changes=['status','url','groupId'].filter(key=>Object.hasOwn(changeInfo,key));
+    if(!changes.length)return;
+    void recordTelemetry('browser_tab_updated',{...tabEventFields(tab),tab_id:tabId,
+      change:changes.join('_'),url_class:tabUrlClass(changeInfo.url||tab?.url)});
+  });
+  chrome.tabs?.onRemoved?.addListener((tabId,info)=>{
+    void recordTelemetry('browser_tab_removed',{tab_id:tabId,
+      window_id:info?.windowId,is_window_closing:!!info?.isWindowClosing});
+  });
+  chrome.tabs?.onActivated?.addListener(info=>{
+    void recordTelemetry('browser_tab_activated',{tab_id:info?.tabId,window_id:info?.windowId});
+  });
+  chrome.tabs?.onAttached?.addListener((tabId,info)=>{
+    void recordTelemetry('browser_tab_attached',{tab_id:tabId,window_id:info?.newWindowId});
+  });
+  chrome.tabs?.onDetached?.addListener((tabId,info)=>{
+    void recordTelemetry('browser_tab_detached',{tab_id:tabId,window_id:info?.oldWindowId});
+  });
+  chrome.windows?.onFocusChanged?.addListener(windowId=>{
+    void recordTelemetry('browser_window_focus_changed',{window_id:windowId});
+  });
+  chrome.windows?.onCreated?.addListener(window=>{
+    void recordTelemetry('browser_window_created',{window_id:window?.id});
+  });
+  chrome.windows?.onRemoved?.addListener(windowId=>{
+    void recordTelemetry('browser_window_removed',{window_id:windowId});
+  });
+  chrome.runtime?.onSuspend?.addListener(()=>{
+    void recordTelemetry('worker_suspend',{worker_age_ms:Date.now()-Date.parse(WORKER_LOADED_AT)});
+  });
+}
+installBrowserActivityTelemetry();
+void recordTelemetry('worker_boot');
+void captureBrowserSnapshot('worker_boot');
 
 function validateBase(value) {
   const u = new URL(value);
@@ -107,8 +293,12 @@ async function setAlarm() {
   // MV3 service workers are ephemeral. Alarms reawaken them when Chrome is open.
   await chrome.alarms.create(ALARM, {periodInMinutes:0.5});
 }
-async function relayFetch(config,method,path,body) {
+async function relayFetch(config,method,path,body,traceHeaders={}) {
   const controller = new AbortController();
+  const started=Date.now();
+  const stage=path==='/device/poll'?'device_poll':
+    path==='/device/report'?'device_report':'relay_other';
+  await recordTelemetry('http_request_start',{stage,action:method,api:'fetch'});
   const timeout=setTimeout(()=>controller.abort(),12000);
   try {
     const revision=VALID_SHA.test(BOOT_BUILD?.revision||'') ? BOOT_BUILD.revision : 'unknown';
@@ -116,25 +306,45 @@ async function relayFetch(config,method,path,body) {
       method,cache:'no-store',signal:controller.signal,
       headers:{'Authorization':`Bearer ${config.token}`,'X-Launcher-Device-Id':config.deviceId,
         'X-Launcher-Revision':revision,
-        ...(body ? {'Content-Type':'application/json'}:{})},
+        ...(body ? {'Content-Type':'application/json'}:{}),...traceHeaders},
       ...(body ? {body:JSON.stringify(body)} : {}),
     });
     const data=await response.json();
+    await recordTelemetry('http_request_end',{stage,action:method,api:'fetch',http_status:response.status,
+      duration_ms:Date.now()-started,outcome:response.ok?'ok':'http_error'});
     if(!response.ok) throw new Error(`Relay HTTP ${response.status}: ${data.error||'unknown'}`);
     return data;
+  } catch(err) {
+    await recordTelemetry('http_request_error',{stage,action:method,api:'fetch',
+      duration_ms:Date.now()-started,error_name:err?.name||'Error'});
+    throw err;
   } finally {clearTimeout(timeout);}
 }
 async function awaitTab(tabId) {
   // ChatGPT can stay "loading" for minutes while its analytics requests hang.
   // After 30 seconds on a committed chatgpt.com page, go on: the page driver
   // waits for the composer itself. Fail only if the page never arrived.
-  for(let i=0;i<450;i++) {
-    const tab=await chrome.tabs.get(tabId);
-    if(tab.status==='complete' && /^https:\/\/chatgpt\.com\//.test(tab.url||'')) return;
-    if(i>=150 && /^https:\/\/chatgpt\.com\//.test(tab.url||'')) return;
-    await new Promise(r=>setTimeout(r,200));
+  const started=Date.now();
+  await recordTelemetry('tab_load_wait_start',{stage:'tab_load',tab_id:tabId});
+  try {
+    for(let i=0;i<450;i++) {
+      const tab=await chrome.tabs.get(tabId);
+      if(tab.status==='complete' && /^https:\/\/chatgpt\.com\//.test(tab.url||'')) {
+        await recordTelemetry('tab_load_wait_end',{stage:'tab_load',tab_id:tabId,duration_ms:Date.now()-started,tab_status:tab.status});
+        return;
+      }
+      if(i>=150 && /^https:\/\/chatgpt\.com\//.test(tab.url||'')) {
+        await recordTelemetry('tab_load_wait_end',{stage:'tab_load',tab_id:tabId,duration_ms:Date.now()-started,tab_status:tab.status});
+        return;
+      }
+      await new Promise(r=>setTimeout(r,200));
+    }
+    await recordTelemetry('tab_load_wait_timeout',{stage:'tab_load',tab_id:tabId,duration_ms:Date.now()-started,reason:'page_not_ready_90s'});
+    throw new Error('ChatGPT page did not open within 90 seconds');
+  } catch(err) {
+    await recordTelemetry('tab_load_wait_error',{stage:'tab_load',tab_id:tabId,duration_ms:Date.now()-started,error_name:err?.name||'Error'});
+    throw err;
   }
-  throw new Error('ChatGPT page did not open within 90 seconds');
 }
 async function waitAfterOpening() {
   // Give the newly opened or focused chat a short, varied settling interval
@@ -197,12 +407,12 @@ async function groupChatTab(job,tab) {
   try {
     // Group IDs are scoped to a Chrome session/window; resolve by title in the
     // tab's own window so restored sessions never depend on persisted group IDs.
-    const groups=await chrome.tabGroups.query({windowId:tab.windowId});
+    const groups=await traceStage('chrome_tab_group_query',job,()=>chrome.tabGroups.query({windowId:tab.windowId}));
     const existing=groups.find(group=>group.title===spec.title);
     let groupId=Number.isInteger(existing?.id)?existing.id:null;
-    if(groupId===null)groupId=await chrome.tabs.group({tabIds:[tab.id]});
-    else if(tab.groupId!==groupId)await chrome.tabs.group({tabIds:[tab.id],groupId});
-    await chrome.tabGroups.update(groupId,{title:spec.title,color:spec.color});
+    if(groupId===null)groupId=await traceStage('chrome_tabs_group',job,()=>chrome.tabs.group({tabIds:[tab.id]}));
+    else if(tab.groupId!==groupId)await traceStage('chrome_tabs_group',job,()=>chrome.tabs.group({tabIds:[tab.id],groupId}));
+    await traceStage('chrome_tab_group_update',job,()=>chrome.tabGroups.update(groupId,{title:spec.title,color:spec.color}));
     return {...tab,groupId};
   } catch {
     // Tab grouping is an organizational enhancement, never a delivery gate.
@@ -213,7 +423,7 @@ async function openChatTab(job,{fresh=false}={}) {
   // Reuse only a matching conversation, or a New chat tab whose composer is
   // positively confirmed empty. Never navigate an unrelated ChatGPT tab.
   if(!fresh) {
-    const candidates=await chrome.tabs.query({url:'https://chatgpt.com/*'});
+    const candidates=await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/*'}));
     let match=null;
     if(job.action==='start') {
       const homes=candidates.filter(t=>Number.isInteger(t.id) && isNewChatTab(t.url) && t.status==='complete');
@@ -225,7 +435,7 @@ async function openChatTab(job,{fresh=false}={}) {
       const candidate=homes.at(-1);
       if(candidate) {
         try {
-          const probe=(await runDriver(driverScript(),candidate,{action:'probe'},{timeoutMs:5000}))?.result;
+          const probe=(await runDriver(driverScript(),candidate,{id:job.id,action:'probe'},{timeoutMs:5000}))?.result;
           if(probe && typeof probe.draft==='boolean' && typeof probe.answering==='boolean' &&
               !probe.draft && !probe.answering) match=candidate;
         } catch { /* A slow/unreadable home tab stays untouched; start in a fresh tab. */ }
@@ -236,15 +446,15 @@ async function openChatTab(job,{fresh=false}={}) {
     }
     if(match) {
       const grouped=await groupChatTab(job,match);
-      await chrome.tabs.update(match.id,{active:true});
-      if(Number.isInteger(match.windowId)) await chrome.windows.update(match.windowId,{focused:true});
+      await traceStage('chrome_tabs_update',job,()=>chrome.tabs.update(match.id,{active:true}));
+      if(Number.isInteger(match.windowId)) await traceStage('chrome_windows_focus',job,()=>chrome.windows.update(match.windowId,{focused:true}));
       return {...grouped,reused:true};
     }
   }
-  const tab=await chrome.tabs.create({url:job.action==='start'?'https://chatgpt.com/':job.chat_url,active:true});
+  const tab=await traceStage('chrome_tabs_create',job,()=>chrome.tabs.create({url:job.action==='start'?'https://chatgpt.com/':job.chat_url,active:true}));
   await groupChatTab(job,tab);
   // An active tab can still belong to an unfocused Chrome window.
-  if(Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId,{focused:true});
+  if(Number.isInteger(tab.windowId)) await traceStage('chrome_windows_focus',job,()=>chrome.windows.update(tab.windowId,{focused:true}));
   return tab;
 }
 function driverScript() {
@@ -290,7 +500,7 @@ async function runDriver(script,tab,payload,{timeoutMs}={}) {
           } catch {return false;}
         };
         if(expected&&!matches())return null;
-        const result=await (payload.action==='probe' ? globalThis.chatGPTLauncherProbe() :
+        const result=await (payload.action==='probe' ? globalThis.chatGPTLauncherProbe(payload) :
           payload.action==='read' ? globalThis.chatGPTLauncherRead(payload) :
           payload.action==='reconcile' ? globalThis.chatGPTLauncherReconcile(payload) :
           payload.action==='book_stop' ? globalThis.chatGPTLauncherStopBook(payload) :
@@ -348,29 +558,30 @@ async function runDriver(script,tab,payload,{timeoutMs}={}) {
       throw new Error(`${error.message}; ${context}`);
     }
   };
-  if(!sending&&!['read','reconcile','probe','book_stop'].includes(payload.action)) return invoke();
+  if(!sending&&!['read','reconcile','probe','book_stop'].includes(payload.action))
+    return traceStage('chrome_scripting',payload,invoke);
   // Composer (90s) + history (60s) + settling (1s), with Chrome API headroom.
   const deadlineMs=Number.isFinite(timeoutMs)?Math.max(1000,Math.floor(timeoutMs)):(sending?900000:180000);
   let timer;
   try {
-    return await Promise.race([invoke(),new Promise((_,reject)=>{
+    return await traceStage('chrome_scripting',payload,()=>Promise.race([invoke(),new Promise((_,reject)=>{
       timer=setTimeout(()=>reject(new Error(sending ?
         'Browser send timed out; delivery remains unconfirmed; do not resend' : payload.action==='book_stop' ?
         'Book Stop observation timed out; outcome unconfirmed' :
         `Read-only browser inspection timed out; no prompt submitted; waiting for ${waiting}`)),deadlineMs);
-    })]);
+    })]));
   } finally {clearTimeout(timer);}
 }
 async function closeChat(job,script) {
   // Optional housekeeping: never close a tab holding someone's unsent draft
   // or a reply that ChatGPT is still writing.
-  const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/*'}))
+  const tabs=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/*'})))
     .filter(t=>Number.isInteger(t.id) && sameConversationUrl(t.url,job.chat_url));
   if(!tabs.length) return {status:'closed',chat_url:job.chat_url,message:'No open tab for this conversation'};
   let closed=0; const kept=[];
   for(const tab of tabs) {
     let probe=null;
-    try {probe=(await runDriver(script,tab,{action:'probe'},{timeoutMs:5000}))?.result;}
+    try {probe=(await runDriver(script,tab,{id:job.id,action:'probe'},{timeoutMs:5000}))?.result;}
     catch(err) {
       kept.push('inspection failed: '+String(err?.message||err).slice(0,350));
       break; // Optional cleanup must release this profile when an exact-tab probe stalls.
@@ -378,7 +589,7 @@ async function closeChat(job,script) {
     if(!probe) kept.push('page not ready');
     else if(probe.draft) kept.push('unsent draft');
     else if(probe.answering) kept.push('ChatGPT still answering');
-    else {await chrome.tabs.remove(tab.id);closed++;}
+    else {await traceStage('chrome_tabs_remove',job,()=>chrome.tabs.remove(tab.id));closed++;}
   }
   if(!closed) return {status:'blocked',chat_url:job.chat_url,message:'Tab left open: '+kept.join(', ')+'; try again later'};
   return {status:kept.length?'blocked':'closed',chat_url:job.chat_url,
@@ -418,13 +629,13 @@ async function pressRefreshTools() {
 }
 async function refreshPluginTools(job) {
   if(!validPluginUrl(job.chat_url))throw Error('Invalid ChatGPT plugin settings URL');
-  const tab=await chrome.tabs.create({url:job.chat_url,active:true});
-  if(Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId,{focused:true});
+  const tab=await traceStage('chrome_tabs_create',job,()=>chrome.tabs.create({url:job.chat_url,active:true}));
+  if(Number.isInteger(tab.windowId)) await traceStage('chrome_windows_focus',job,()=>chrome.windows.update(tab.windowId,{focused:true}));
   await awaitTab(tab.id);
-  const [result]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:pressRefreshTools,args:[{action:'refresh_tools'}]});
+  const [result]=await traceStage('chrome_scripting_refresh_tools',job,()=>chrome.scripting.executeScript({target:{tabId:tab.id},func:pressRefreshTools,args:[{action:'refresh_tools'}]}));
   const out=result?.result&&typeof result.result.status==='string'?result.result:
     {status:'needs_review',message:'No result from the plugin page; check whether tools were refreshed'};
-  if(out.status==='refreshed') await chrome.tabs.remove(tab.id);
+  if(out.status==='refreshed') await traceStage('chrome_tabs_remove',job,()=>chrome.tabs.remove(tab.id));
   return {status:out.status,chat_url:null,message:out.message||''};
 }
 async function execute(job) {
@@ -435,7 +646,7 @@ async function execute(job) {
     !validChatUrl(job.chat_url))throw Error('Invalid ChatGPT conversation URL');
   if(job.action==='close') return closeChat(job,driverScript());
   if(job.action==='book_stop') {
-    const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/*'}))
+    const tabs=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/*'})))
       .filter(t=>Number.isInteger(t.id)&&sameConversationUrl(t.url,job.chat_url));
     if(tabs.length>1)return {status:'blocked',chat_url:job.chat_url,message:'Exact book tab is ambiguous'};
     const tab=tabs[0]?await groupChatTab(job,tabs[0]):await openChatTab(job);
@@ -449,7 +660,7 @@ async function execute(job) {
   let exactReconcileTab=null;
   if(job.action==='reconcile'&&job.chat_url) {
     // A book observer may inspect an existing tab, but must never open or focus a retired one.
-    const matches=(await chrome.tabs.query({url:'https://chatgpt.com/c/*'}))
+    const matches=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/c/*'})))
       .filter(t=>Number.isInteger(t.id)&&validChatUrl(t.url)&&sameConversationUrl(t.url,job.chat_url));
     if(matches.length!==1)return {status:'read',chat_url:null,
       delivery_evidence:'unknown',evidence_kind:'unconfirmed',execution_evidence:'unknown',
@@ -458,7 +669,7 @@ async function execute(job) {
   }
   if(job.action==='reconcile'&&!job.chat_url) {
     // Scan existing conversations only; the page driver returns marker evidence, never text.
-    const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/c/*'}))
+    const tabs=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({url:'https://chatgpt.com/c/*'})))
       .filter(t=>Number.isInteger(t.id)&&validChatUrl(t.url));
     const maxTabs=12;
     const scanTruncated=tabs.length>maxTabs;
@@ -514,7 +725,7 @@ async function execute(job) {
     if(!['start','continue'].includes(job.action) || !/frame.*removed|frame.*navigat/i.test(String(err.message||err))) throw err;
     try {
       await awaitTab(tab.id);
-      const probe=await runDriver(script,tab,{action:'reconcile',verify_job_id:job.id});
+      const probe=await runDriver(script,tab,{id:job.id,action:'reconcile',verify_job_id:job.id});
       const observed=probe?.result;
       if(observed?.delivery_evidence==='sent' &&
           (job.action==='start'?validChatUrl(observed.chat_url):sameConversationUrl(observed.chat_url,job.chat_url))) {
@@ -567,6 +778,7 @@ async function flushPending(config) {
 }
 async function sendHeartbeat(config) {
   const version=await runningVersion();
+  const batch=await readTelemetryBatch(100);
   const status={
     type:'heartbeat',schema_version:1,
     commands_enabled:!!config.enabled,
@@ -576,9 +788,14 @@ async function sendHeartbeat(config) {
     runtime_integrity:version.runtime_integrity,
     runtime_loaded_at:version.runtime_loaded_at,
     updater:version.updater,
+    ...(batch.events.length?{telemetry_events:batch.events}:{}),
   };
   const response=await relayFetch(config,'POST','/device/report',status);
   if(!response.ok) throw new Error('Heartbeat was not acknowledged');
+  if(batch.events.length&&response.telemetry_accepted===batch.events.length) {
+    telemetryAcknowledged=batch.end_sequence;
+    await api.set({[TELEMETRY_ACK_KEY]:telemetryAcknowledged});
+  }
   await api.set({lastHeartbeatAt:new Date().toISOString(),
     lastReportedRevision:response.reported_revision||null,
     serverDeviceName:response.device_name||config.deviceId,
@@ -587,60 +804,120 @@ async function sendHeartbeat(config) {
   return version;
 }
 async function poll() {
+  const pollId=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
   if(polling) {
+    await recordTelemetry('poll_skipped_busy',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
     try {
       const {config}=await api.get('config');
+      await recordTelemetry('busy_heartbeat_start',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
       await sendHeartbeat(config);
+      await recordTelemetry('busy_heartbeat_end',{poll_id:pollId,claimed_job_id:activePoll?.job_id});
       return {busy:true};
-    } catch(err) {return {busy:true,error:String(err.message||err)};}
+    } catch(err) {
+      await recordTelemetry('busy_heartbeat_error',{poll_id:pollId,error_name:err?.name||'Error'});
+      return {busy:true,error:String(err.message||err)};
+    }
   }
   polling=true;
+  const pollStarted=Date.now();
+  activePoll={poll_id:pollId,started_at:pollStarted,job_id:null};
+  let config=null,outcome='error';
+  await recordTelemetry('poll_start',{poll_id:pollId});
   try {
-    let {config}=await api.get('config');
-    if(!config?.token || !config?.url) return {unconfigured:true};
+    config=(await api.get('config')).config;
+    await recordTelemetry('poll_config_loaded',{poll_id:pollId,commands_enabled:!!config?.enabled,
+      pending_report:!!(await api.get('pendingReport')).pendingReport});
+    if(!config?.token || !config?.url) {outcome='unconfigured';return {unconfigured:true};}
     await flushPending(config);
+    await recordTelemetry('heartbeat_start',{poll_id:pollId});
     const version=await sendHeartbeat(config);
+    await recordTelemetry('heartbeat_end',{poll_id:pollId,update_state:version.update_state});
     // Activate newly installed files here, where no job is running. The separate
     // revision alarm fires together with this one and then always sees a poll in
     // progress, so on its own it may never get a turn.
     if(version.update_state!=='current') await checkDevReload({fromPoll:true});
-    if(!config.enabled) return {commands_disabled:true,heartbeat_sent:true,version};
-    if(version.update_state!=='current') return {
-      commands_blocked:true,reason:'Running version is not verified against installed files',
-      heartbeat_sent:true,version,
-    };
+    if(!config.enabled) {outcome='commands_disabled';return {commands_disabled:true,heartbeat_sent:true,version};}
+    if(version.update_state!=='current') {
+      outcome='commands_blocked';
+      await recordTelemetry('poll_commands_blocked',{poll_id:pollId,reason:'runtime_revision_unverified',update_state:version.update_state});
+      return {commands_blocked:true,reason:'Running version is not verified against installed files',heartbeat_sent:true,version};
+    }
     let completed;
     for(;;) {
       config=(await api.get('config')).config;
-      if(!config?.enabled)return completed||{commands_disabled:true};
-      if(completed&&(await sendHeartbeat(config)).update_state!=='current')return completed;
-      const data=await relayFetch(config,'GET','/device/poll');
+      if(!config?.enabled) {outcome='commands_disabled';return completed||{commands_disabled:true};}
+      if(completed&&(await sendHeartbeat(config)).update_state!=='current') {outcome='commands_blocked';return completed;}
+      const requestStarted=Date.now();
+      await recordTelemetry('relay_poll_start',{poll_id:pollId});
+      let data;
+      try {data=await relayFetch(config,'GET','/device/poll',undefined,{
+        'X-Launcher-Poll-Id':pollId,'X-Launcher-Worker-Id':WORKER_ID,
+      });}
+      catch(err) {
+        await recordTelemetry('relay_poll_error',{poll_id:pollId,duration_ms:Date.now()-requestStarted,error_name:err?.name||'Error'});
+        throw err;
+      }
       const job=data.job;
-      if(!job) return completed||{idle:true,heartbeat_sent:true,version};
+      await recordTelemetry('relay_poll_response',{poll_id:pollId,duration_ms:Date.now()-requestStarted,
+        outcome:job?'job_received':'queue_empty',job_id:job?.id,action:job?.action});
+      if(!job) {outcome=completed?'completed':'idle';return completed||{idle:true,heartbeat_sent:true,version};}
+      activePoll.job_id=job.id;
+      await recordTelemetry('job_received',{poll_id:pollId,job_id:job.id,action:job.action});
       await api.set({pendingReport:{job_id:job.id,status:'needs_review',
         message:'Browser action interrupted; verify before retrying'}});
       let result;
-      try {result=await execute(job);}
-      catch(err) {result={status:'needs_review',
-        message:'Automation failed or was interrupted: '+err.message+'. Check the tab before retrying.'};}
+      const executeStarted=Date.now();
+      await recordTelemetry('job_execute_start',{poll_id:pollId,job_id:job.id,action:job.action});
+      try {
+        result=await execute(job);
+        await recordTelemetry('job_execute_end',{poll_id:pollId,job_id:job.id,action:job.action,
+          duration_ms:Date.now()-executeStarted,outcome:result.status});
+      } catch(err) {
+        await recordTelemetry('job_execute_error',{poll_id:pollId,job_id:job.id,action:job.action,
+          duration_ms:Date.now()-executeStarted,error_name:err?.name||'Error'});
+        result={status:'needs_review',message:'Automation failed or was interrupted: '+err.message+'. Check the tab before retrying.'};
+      }
       await api.set({pendingReport:{job_id:job.id,...result}});
+      await recordTelemetry('job_report_start',{poll_id:pollId,job_id:job.id,outcome:result.status});
       await flushPending(config);
+      await recordTelemetry('job_report_end',{poll_id:pollId,job_id:job.id,outcome:result.status});
       completed={job_id:job.id,...result,version};
-      if(['blocked','needs_review','failed'].includes(result.status))return completed;
+      activePoll.job_id=null;
+      if(['blocked','needs_review','failed'].includes(result.status)) {outcome=result.status;return completed;}
     }
   } catch(err) {
+    outcome='error';
+    await recordTelemetry('poll_error',{poll_id:pollId,error_name:err?.name||'Error'});
     await api.set({lastError:{message:String(err.message||err).slice(0,350),at:new Date().toISOString()}});
     return {error:String(err.message||err)};
-  } finally {polling=false;}
+  } finally {
+    await recordTelemetry('poll_end',{poll_id:pollId,duration_ms:Date.now()-pollStarted,
+      outcome,job_id:activePoll?.job_id,storage_failures:telemetryStorageFailures});
+    polling=false;activePoll=null;
+  }
 }
-chrome.runtime.onInstalled.addListener(()=>{void setAlarm();void armDevReload();void poll();});
-chrome.runtime.onStartup.addListener(()=>{void setAlarm();void armDevReload();void poll();});
+chrome.runtime.onInstalled.addListener(()=>{void recordTelemetry('runtime_installed');void setAlarm();void armDevReload();void poll();});
+chrome.runtime.onStartup.addListener(()=>{void recordTelemetry('runtime_startup');void setAlarm();void armDevReload();void poll();});
 chrome.alarms.onAlarm.addListener(alarm=>{
-  if(alarm.name===ALARM) void poll();
-  if(alarm.name===REVISION_ALARM) void checkDevReload();
+  if(alarm.name===ALARM) {
+    void recordTelemetry('alarm_fired',{stage:'poll_alarm'});
+    void captureBrowserSnapshot('poll_alarm');
+    void poll();
+  }
+  if(alarm.name===REVISION_ALARM) {void recordTelemetry('alarm_fired',{stage:'revision_alarm'});void checkDevReload();}
 });
 chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
   (async()=>{
+    if(message.type==='TRACE_STAGE') {
+      if(!/^[a-f0-9-]{36}$/i.test(message.job_id||'')||
+        !['start','continue','read','reconcile','probe','book_stop'].includes(message.action)||
+        !/^[a-z][a-z0-9_]{0,47}$/.test(message.stage||'')||
+        !['start','end','error'].includes(message.phase))return {ok:false};
+      await recordTelemetry('page_driver_stage',{job_id:message.job_id,action:message.action,
+        stage:message.stage,phase:message.phase,duration_ms:message.duration_ms,
+        outcome:message.outcome,error_name:message.error_name,reason:message.reason});
+      return {ok:true};
+    }
     if(message.type==='CONFIGURE') {
       const c=message.config;
       validateBase(c.url);
@@ -654,6 +931,7 @@ chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
       if(!config) throw new Error('First configure the relay');
       return await sendHeartbeat(config); // Read-only, never claims queued work.
     }
+    if(message.type==='GET_TELEMETRY_EXPORT') return await readTelemetryExport();
     if(message.type==='GET_UPDATE_STATUS') {
       // A tiny local file only, no GitHub network call or repeated file hashes.
       const updater=await readLocalJson('updater-status.json');

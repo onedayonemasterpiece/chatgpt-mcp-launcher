@@ -162,4 +162,30 @@ $('updateNow').addEventListener('click',()=>{
 $('refresh').addEventListener('click',async()=>{
   try {await showVersion();} catch(err) {status('Ошибка: '+err.message);}
 });
+$('exportLog').addEventListener('click',async()=>{
+  const button=$('exportLog');
+  button.disabled=true;
+  try {
+    const result=await chrome.runtime.sendMessage({type:'GET_TELEMETRY_EXPORT'});
+    if(!result||result.error)throw new Error(result?.error||'Журнал недоступен');
+    const metadata={...result};
+    delete metadata.events;
+    const lines=[JSON.stringify({record_type:'launcher_log_export',...metadata}),
+      ...(result.events||[]).map(event=>JSON.stringify(event))];
+    const blob=new Blob([lines.join('\n')+'\n'],{type:'application/x-ndjson;charset=utf-8'});
+    const href=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=href;
+    const device=String(result.device_id||'chrome').replace(/[^a-z0-9_-]+/gi,'-');
+    link.download='chatgpt-launcher-'+device+'-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jsonl';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(()=>URL.revokeObjectURL(href),1000);
+    $('logInfo').textContent=`Событий: ${result.event_count}; пропущено из-за лимита: ${result.dropped_events}; ожидает отправки: ${result.pending_uploads}`;
+    status('Журнал выгружен в JSONL. В файл вошли все события, сохранённые в локальном профиле Chrome.');
+  } catch(err) {
+    status('Не удалось выгрузить журнал: '+err.message);
+  } finally {button.disabled=false;}
+});
 init();

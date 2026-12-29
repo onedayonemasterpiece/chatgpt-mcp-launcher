@@ -337,6 +337,7 @@ test('a new chat reports the final slug, never a temporary local or intermediate
 function readFixture({replies=[],streaming=false,historyError=false,frames=[],href='https://chatgpt.com/c/abcd1234'}={}) {
  const visible=()=>({width:160,height:34});
  const state={clicks:0,insertions:0};
+ const clock=Date.now();
  const editor={id:'prompt-textarea',innerText:'',textContent:'',isConnected:true,getBoundingClientRect:visible,
    getAttribute:()=>null,matches:()=>false,closest:()=>null,focus:()=>{},dispatchEvent:()=>true};
  const stop={isConnected:true,getBoundingClientRect:visible,click:()=>state.clicks++};

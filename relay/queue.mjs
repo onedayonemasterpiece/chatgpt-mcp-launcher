@@ -1861,15 +1861,18 @@ export class FileQueue {
       timeline
     };
   }
-  async claim(deviceId) {
+  async claim(deviceId,{withDecision=false}={}) {
     return this.#run(async()=>{
       const now=this.now();
       let changed=this.#advanceBookRest(now);
       if(this.#expire(now))changed=true;
       if(changed)await this.#save(); // rest and expiration are durable before delivery
       // A Chrome profile is one serial browser executor, even if duplicate or restarted
-      // extension workers ask Relay for work at the same time.
-      if(this.#state.jobs.some(job=>job.device_id===deviceId&&job.status==='claimed'))return null;
+      // extension workers ask Relay for work at the same time. Return the exact blocker
+      // to the poll logger without changing the existing claim() result contract.
+      const blocking=this.#state.jobs.find(job=>job.device_id===deviceId&&job.status==='claimed');
+      if(blocking)return withDecision?{job:null,reason:'device_has_claimed_job',blocking_job_id:blocking.id}:null;
+      const queuedBefore=this.#state.jobs.filter(job=>job.status==='queued').length;
       let job=null;
       // Keep safety stops first, then due goals and owner-facing work. Book turns
       // use the remaining browser capacity; optional tab cleanup drains last.
@@ -1924,7 +1927,7 @@ export class FileQueue {
         job=candidate;break;
       }
       if(changed)await this.#save();
-      if(!job)return null;
+      if(!job)return withDecision?{job:null,reason:queuedBefore?'no_eligible_job':'queue_empty',queued_count:queuedBefore}:null;
       const goalStart=job.action==='start'&&!!job.goal_id&&!!job.goal_lane_id;
       if(goalStart) {
         // Goal starts keep their configured, authenticated profile; only queue priority changes.
@@ -1952,13 +1955,14 @@ export class FileQueue {
       await this.#save();
       const sends=job.action==='start'||job.action==='continue';
       const effectivePrompt=(job.handoff_prefix||'')+(job.prompt||'');
-      return {...job,action:job.delivery_action||job.action,
+      const claimedJob={...job,action:job.delivery_action||job.action,
         ...(job.book_task_id?{slack_thread_url:null}:{}), // Book completion is posted once by relay, not by each ChatGPT turn.
         chat_url:job.delivery_action==='start'?null:job.chat_url,
         request_id:undefined,prompt:sends?effectivePrompt+callbackFooter(job.id)+(job.book_task_id?BOOK_FOOTER:''):job.prompt,
         mention:sends?APP_NAME:undefined,
         own_text:sends?effectivePrompt:undefined,
         ...(job.action==='reconcile'?{verify_job_id:job.reconcile_of}:{} )}; // Browser sees one new-chat send, never the old tab
+      return withDecision?{job:claimedJob,reason:'job_claimed'}:claimedJob;
     });
   }
   async report(deviceId,data) {
