@@ -28,9 +28,13 @@ const s=JSON.parse(readFileSync(process.env.LAUNCHER_EXISTING_QUEUE,'utf8'));
 if(!Array.isArray(s.jobs))throw new Error('Invalid existing queue schema');
 const queued=s.jobs.filter(j=>j.status==='queued');
 const claimed=s.jobs.filter(j=>j.status==='claimed');
-if(claimed.length)throw new Error('Refusing to interrupt '+claimed.length+' claimed job(s)');
-// Queued jobs are durable in this same queue file, which is backed up below.
-console.log('Preflight: no claimed jobs; preserving '+queued.length+' queued job(s)');
+// Closing a tab is optional, idempotent housekeeping: the conversation remains saved and can be reopened.
+// A continuous stream of close claims must not hold releases behind foreground work.
+const blocking=claimed.filter(j=>j.action!=='close');
+const closeClaims=claimed.length-blocking.length;
+if(blocking.length)throw new Error('Refusing to interrupt '+blocking.length+' claimed work job(s)');
+// Queued jobs remain durable in this same queue file, backed up below.
+console.log('Preflight: no claimed work jobs; preserving '+queued.length+' queued job(s); allowing '+closeClaims+' claimed close housekeeping job(s)');
 JS
 fi
 mkdir -p -m 0700 "$BACKUP_DIR"
