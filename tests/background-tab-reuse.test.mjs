@@ -11,11 +11,13 @@ const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
 function fixture(openTabs=[],opts={}) {
-  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[]};
+  const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[]};
   const state=opts.state||{}, deadlines=new Map();
   let releaseScript;
   const tabs=new Map(openTabs.map(t=>[t.id,{status:'complete',windowId:1,...t}]));
   let newTabId=100;
+  let newGroupId=500;
+  const groups=[];
   let reads=0;
   const chrome={
     storage:{local:{get:async()=>({...state}),set:async value=>Object.assign(state,value)}},
@@ -38,6 +40,36 @@ function fixture(openTabs=[],opts={}) {
         const tab={id:newTabId++,windowId:3,status:'complete',url:params.url};
         tabs.set(tab.id,tab);
         return tab;
+      },
+      group:async({tabIds,groupId})=>{
+        if(opts.groupingFailure)throw Error('Tab grouping denied');
+        const ids=Array.isArray(tabIds)?tabIds:[tabIds];
+        let group=groups.find(item=>item.id===groupId);
+        if(!group) {
+          const tab=tabs.get(ids[0]);
+          group={id:newGroupId++,windowId:tab?.windowId??3,title:'',color:'grey',collapsed:false};
+          groups.push(group);
+          calls.groupCreated.push(group.id);
+        }
+        for(const id of ids) {
+          const tab=tabs.get(id);
+          if(tab)tab.groupId=group.id;
+        }
+        calls.grouped.push({tabIds:ids,groupId:group.id,created:!Number.isInteger(groupId)});
+        return group.id;
+      },
+    },
+    tabGroups:{
+      query:async({windowId})=>{
+        calls.groupQueries.push(windowId);
+        return groups.filter(group=>group.windowId===windowId).map(group=>({...group}));
+      },
+      update:async(groupId,properties)=>{
+        const group=groups.find(item=>item.id===groupId);
+        if(!group)throw Error('Unknown tab group');
+        calls.groupUpdates.push({groupId,...properties});
+        Object.assign(group,properties);
+        return {...group};
       },
     },
     windows:{update:async(id,params)=>calls.windows.push({id,...params})},
@@ -70,14 +102,18 @@ function fixture(openTabs=[],opts={}) {
       }}];
     }},
   };
+  if(opts.noTabGroupsApi) {
+    delete chrome.tabs.group;
+    delete chrome.tabGroups;
+  }
   const random=Object.create(Math);
   if(opts.random!==undefined) random.random=()=>opts.random;
   const sandbox={chrome,URL,Date,Number,Math:random,AbortController,
     setTimeout:(cb,ms)=>{calls.delays.push(ms);if(ms===5000||ms===180000||ms===900000){const id={};deadlines.set(id,cb);return id;}Promise.resolve().then(cb);return 1;},
     clearTimeout:id=>deadlines.delete(id),fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
-  return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,calls,getReads:()=>reads,
-    sandbox,state,deadlines,releaseScript:()=>releaseScript?.([]),
+  return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,openChatTab:sandbox.openChatTab,
+    calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.([]),
     fireDeadline:()=>{assert.equal(deadlines.size,1);[...deadlines.values()][0]();}};
 }
 
@@ -649,6 +685,75 @@ test('close-chat reports partial closure truthfully when another matching tab is
   assert.equal(result.status,'blocked');
   assert.deepEqual(f.calls.removed,[44]);
   assert.match(result.message,/still answering/);
+});
+
+test('book tabs join one named group in each Chrome window, including subsequent launches',async()=>{
+  const f=fixture();
+  const first=await f.sandbox.openChatTab({action:'start',book_task_id:'book-one'},{fresh:true});
+  const second=await f.sandbox.openChatTab({action:'start',book_task_id:'book-two'},{fresh:true});
+  assert.equal(first.id,100);
+  assert.equal(second.id,101);
+  assert.equal(f.groups.length,1,'one group is reused in the same Chrome window');
+  assert.equal(f.groups[0].title,'Импорт книг');
+  assert.equal(f.groups[0].color,'green');
+  assert.equal(f.groups[0].windowId,3);
+  assert.deepEqual([...f.tabs.values()].map(tab=>tab.groupId),[f.groups[0].id,f.groups[0].id]);
+  assert.equal(f.calls.groupCreated.length,1);
+  assert.equal(f.calls.grouped.length,2);
+});
+
+test('reused goal conversations join the goal group derived from goal_id',async()=>{
+  const f=fixture([{id:21,url:CHAT}]);
+  const job={action:'continue',chat_url:CHAT,goal_id:'rkb-comments',goal_lane_id:'comments'};
+  const reused=await f.sandbox.openChatTab(job);
+  assert.equal(reused.reused,true);
+  assert.equal(f.calls.created.length,0,'reuse does not create another tab');
+  assert.equal(f.groups.length,1);
+  assert.equal(f.groups[0].title,'RKB Comments');
+  assert.equal(f.tabs.get(21).groupId,f.groups[0].id);
+  assert.deepEqual(f.calls.updated,[{id:21,active:true}]);
+});
+
+test('different persistent goals get distinct named groups within the same window',async()=>{
+  const f=fixture();
+  await f.sandbox.openChatTab({action:'start',goal_id:'rkb-comments',goal_lane_id:'comments'},{fresh:true});
+  await f.sandbox.openChatTab({action:'start',goal_id:'goal-memory-mcp',goal_lane_id:'main'},{fresh:true});
+  assert.deepEqual(f.groups.map(group=>group.title),['RKB Comments','Goal Memory MCP']);
+  assert.equal(new Set([...f.tabs.values()].map(tab=>tab.groupId)).size,2);
+  assert.notEqual(f.groups[0].color,f.groups[1].color);
+});
+
+test('book Stop also groups an already-open book conversation',async()=>{
+  const f=fixture([{id:21,url:CHAT}],{driverResults:[{
+    status:'stopped',chat_url:CHAT,message:'Book turn stopped',
+  }]});
+  const result=await f.execute({action:'book_stop',id:'book-stop-group',chat_url:CHAT,book_task_id:'book-one'});
+  assert.equal(result.status,'stopped');
+  assert.equal(f.groups.length,1);
+  assert.equal(f.groups[0].title,'Импорт книг');
+  assert.equal(f.tabs.get(21).groupId,f.groups[0].id);
+});
+
+test('ordinary ChatGPT tasks remain outside Launcher tab groups',async()=>{
+  const f=fixture();
+  await f.sandbox.openChatTab({action:'open',chat_url:CHAT},{fresh:true});
+  assert.equal(f.groups.length,0);
+  assert.equal(f.calls.grouped.length,0);
+});
+
+test('a Chrome tab-group API failure never blocks opening the ChatGPT tab',async()=>{
+  const f=fixture([],{groupingFailure:true});
+  const tab=await f.sandbox.openChatTab({action:'start',book_task_id:'book-one'},{fresh:true});
+  assert.equal(tab.id,100);
+  assert.equal(f.calls.created.length,1);
+  assert.equal(f.groups.length,0);
+});
+
+test('older Chrome without the tabGroups API continues to open book tabs normally',async()=>{
+  const f=fixture([],{noTabGroupsApi:true});
+  const tab=await f.sandbox.openChatTab({action:'start',book_task_id:'book-one'},{fresh:true});
+  assert.equal(tab.id,100);
+  assert.equal(f.calls.created.length,1);
 });
 
 test('refresh_tools opens the plugin settings page, presses once and closes the tab',async()=>{
