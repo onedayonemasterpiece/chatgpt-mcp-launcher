@@ -611,15 +611,15 @@ export class FileQueue {
           !(j.previous_chat_url&&j.status==='sent'&&!j.result_chat_url));
         if(removable>=0) {
           const [pruned]=this.#state.jobs.splice(removable,1);
-          if(pruned.request_id) {
-            const {prompt:discardPrompt,handoff_prefix:discardPrefix,model_summary:discardSummary,
-              model_progress:discardProgress,...receiptJob}=pruned;
-            this.#state.request_receipts.push({
-              device_id:pruned.device_id,request_id:pruned.request_id,
-              action:pruned.action,chat_url:pruned.chat_url,prompt_digest:promptDigest(pruned.prompt),
-              job:{...receiptJob,archived:true}
-            });
-          }
+          const {prompt:discardPrompt,handoff_prefix:discardPrefix,model_summary:discardSummary,
+            model_progress:discardProgress,...receiptJob}=pruned;
+          // Keep the compact operational receipt even when the caller supplied
+          // no idempotency key; the fleet activity timeline also reads this history.
+          this.#state.request_receipts.push({
+            device_id:pruned.device_id,request_id:pruned.request_id||null,
+            action:pruned.action,chat_url:pruned.chat_url,prompt_digest:promptDigest(pruned.prompt),
+            job:{...receiptJob,archived:true}
+          });
         }
       }
       const sharedDispatch=args[SHARED_DISPATCH]===true||(internalBook&&action==='start');
@@ -1709,6 +1709,158 @@ export class FileQueue {
   counts() {
     return this.#state.jobs.reduce((o,j)=>{o[j.status]=(o[j.status]||0)+1;return o;},{});
   }
+  activityLog({window_minutes=60,limit=200}={}) {
+    if(!Number.isInteger(window_minutes)||window_minutes<1||window_minutes>1440)
+      throw Error('window_minutes must be 1-1440');
+    if(!Number.isInteger(limit)||limit<1||limit>300)
+      throw Error('limit must be 1-300');
+    const now=this.now(),from=now-window_minutes*60_000;
+    const history=new Map();
+    for(const receipt of this.#state.request_receipts)
+      if(receipt.job?.id)history.set(receipt.job.id,receipt.job);
+    for(const job of this.#state.jobs)if(job?.id)history.set(job.id,job);
+    const all=[...history.values()];
+    const timestamps=job=>[
+      job.created_at,job.claimed_at,job.reported_at,job.model_started_at,
+      job.model_last_report_at,job.model_finished_at,job.page_completed_at
+    ].map(value=>Date.parse(value||'')).filter(Number.isFinite);
+    const relevant=all.filter(job=>timestamps(job).some(at=>at>=from)||
+      ['queued','claimed'].includes(job.status));
+    const categoryOf=job=>{
+      if(['start','continue'].includes(job.action))
+        return job.book_task_id?'book_import':job.goal_id?'persistent_goal':'independent_task';
+      if(job.action==='close'&&(job.book_task_id||job.goal_id))return 'housekeeping';
+      if(job.action==='close'&&/^(book|goal)-close-/.test(job.request_id||''))return 'housekeeping';
+      if(['open','read','reconcile','refresh_tools','close'].includes(job.action))return 'independent_task';
+      return 'internal_ops';
+    };
+    const timingOf=job=>{
+      const at=value=>{const parsed=Date.parse(value||'');return Number.isFinite(parsed)?parsed:null;};
+      const created=at(job.created_at),claimed=at(job.claimed_at),reported=at(job.reported_at);
+      const modelStarted=at(job.model_started_at),modelFinished=at(job.model_finished_at);
+      const duration=(start,end)=>start!==null&&end!==null&&end>=start?Math.round(end-start):null;
+      const queueEnd=claimed??(['queued','expired'].includes(job.status)?reported??now:null);
+      const browserEnd=reported??(claimed!==null?now:null);
+      const modelEnd=modelFinished??(modelStarted!==null?now:null);
+      const elapsedEnd=modelStarted!==null&&!modelFinished?now:modelFinished??reported??now;
+      return {
+        queue_wait_ms:duration(created,queueEnd),
+        browser_action_ms:duration(claimed,browserEnd),
+        model_work_ms:duration(modelStarted,modelEnd),
+        elapsed_ms:duration(created,elapsedEnd)
+      };
+    };
+    const stats=values=>{
+      const sorted=values.filter(Number.isFinite).sort((a,b)=>a-b);
+      if(!sorted.length)return {count:0,total_ms:0,average_ms:null,p95_ms:null};
+      return {count:sorted.length,total_ms:sorted.reduce((sum,value)=>sum+value,0),
+        average_ms:Math.round(sorted.reduce((sum,value)=>sum+value,0)/sorted.length),
+        p95_ms:sorted[Math.min(sorted.length-1,Math.ceil(sorted.length*0.95)-1)]};
+    };
+    const summarize=items=>{
+      const statuses={};
+      for(const job of items)statuses[job.status]=(statuses[job.status]||0)+1;
+      const durations=key=>stats(items.map(job=>timingOf(job)[key]));
+      return {jobs:items.length,statuses,time_ms:{
+        queue_wait:durations('queue_wait_ms'),browser_action:durations('browser_action_ms'),
+        model_work:durations('model_work_ms'),elapsed:durations('elapsed_ms')}};
+    };
+    const grouped=key=>{
+      const groups={};
+      for(const job of relevant) {
+        const name=key(job),items=groups[name]||=[];
+        items.push(job);
+      }
+      return Object.fromEntries(Object.entries(groups).map(([name,items])=>[name,summarize(items)]));
+    };
+    const ordered=relevant.slice().sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0));
+    const timeline=ordered.slice(-limit).map(job=>{
+      const book=this.#state.book_tasks.find(item=>item.id===job.book_task_id);
+      const lane=this.#state.goals.find(item=>item.goal_id===job.goal_id)
+        ?.lanes.find(item=>item.id===job.goal_lane_id);
+      return {
+        job_id:job.id,category:categoryOf(job),action:job.action,device_id:job.device_id,
+        device_name:this.deviceSettings[job.device_id]?.name||job.device_id,
+        status:job.status,model_status:job.model_status||null,
+        execution:this.#execution(job,now),
+        related_id:job.book_task_id||job.goal_id||job.reconcile_of||null,
+        ...(book?{book:{title:book.books[book.index]?.title||null,
+          ingestion_id:book.books[book.index]?.ingestion_id||null}}:{}),
+        ...(lane?{goal:{goal_id:job.goal_id,lane_id:job.goal_lane_id}}:{}),
+        timestamps:{created_at:job.created_at||null,claimed_at:job.claimed_at||null,
+          reported_at:job.reported_at||null,model_started_at:job.model_started_at||null,
+          model_last_report_at:job.model_last_report_at||null,
+          model_finished_at:job.model_finished_at||null,page_completed_at:job.page_completed_at||null},
+        timing_ms:timingOf(job),archived:!!job.archived,
+        result_note:String(job.message||job.book_failure_reason||'').slice(0,240)||null
+      };
+    });
+    const devices=Object.keys(this.devices).map(deviceId=>{
+      const status=this.deviceStatus(deviceId);
+      const queued=this.#state.jobs.filter(job=>job.device_id===deviceId&&job.status==='queued'&&job.shared_dispatch!==true)
+        .sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0));
+      const claimed=this.#state.jobs.find(job=>job.device_id===deviceId&&job.status==='claimed');
+      const latestReport=all.filter(job=>job.device_id===deviceId&&job.reported_at)
+        .sort((a,b)=>Date.parse(b.reported_at)-Date.parse(a.reported_at))[0]?.reported_at||null;
+      const activeBookCount=this.activeBooks().filter(book=>book.device_id===deviceId).length;
+      const sharedBookQueue=this.#state.jobs.filter(job=>job.status==='queued'&&
+        job.shared_dispatch===true&&job.book_task_id&&['start','continue'].includes(job.action)).length;
+      const sharedBookEligible=(this.deviceSettings[deviceId]?.book_slots||0)>activeBookCount?sharedBookQueue:0;
+      const idleNow=status.online&&!claimed&&queued.length===0&&sharedBookEligible===0;
+      const queuedByCategory={};
+      for(const job of queued) {
+        const category=categoryOf(job);
+        queuedByCategory[category]=(queuedByCategory[category]||0)+1;
+      }
+      return {
+        device_id:deviceId,name:status.name,online:status.online,
+        last_seen_at:status.last_seen_at,commands_enabled:status.commands_enabled,
+        active_revision:status.active_revision,installed_revision:status.installed_revision,
+        runtime_integrity:status.runtime_integrity,book_slots:status.book_slots,
+        current_job:claimed?{job_id:claimed.id,action:claimed.action,category:categoryOf(claimed),
+          claimed_at:claimed.claimed_at,running_ms:timingOf(claimed).browser_action_ms}:null,
+        idle_now:idleNow,last_job_reported_at:latestReport,
+        idle_duration_ms:idleNow&&latestReport?Math.max(0,now-Date.parse(latestReport)):null,
+        shared_book_queue_eligible:sharedBookEligible,
+        queued:{count:queued.length,by_category:queuedByCategory,
+          oldest_job_id:queued[0]?.id||null,oldest_age_ms:queued[0]?Math.max(0,now-Date.parse(queued[0].created_at)):null}
+      };
+    });
+    const currentBooks=this.#state.book_tasks.map(task=>({
+      book_task_id:task.id,state:task.state,device_id:task.device_id,
+      title:task.books[task.index]?.title||null,ingestion_id:task.books[task.index]?.ingestion_id||null,
+      current_job_id:task.job_id,activity_state:task.activity?.state||null,
+      accepted_pages:task.activity?.accepted_pages??null,
+      completed_pages:task.activity?.completed_pages??null,
+      last_completed_page_at:task.activity?.last_completed_page_at||null,
+      rest_until:this.#restUntil(task.id,now)
+    }));
+    const goals=this.#state.goals.map(goal=>({
+      goal_id:goal.goal_id,state:goal.state,enabled:goal.enabled,
+      interval_minutes:goal.interval_minutes,device_id:goal.device_id,
+      lanes:goal.lanes.map(lane=>({id:lane.id,run_count:lane.run_count||0,
+        last_job_id:lane.last_job_id||null,last_started_at:lane.last_started_at||null,
+        next_launch_at:lane.next_launch_at||null,done_at:lane.done_at||null,
+        last_enqueue_error:lane.last_enqueue_error||null}))
+    }));
+    return {
+      observed_at:iso(now),window:{from:iso(from),to:iso(now),minutes:window_minutes},
+      summary:{...summarize(relevant),by_category:grouped(categoryOf),
+        by_device:grouped(job=>job.device_id||'unknown')},
+      queue:{counts:this.counts(),oldest_queued_job_id:this.#state.jobs
+        .filter(job=>job.status==='queued').sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0))[0]?.id||null,
+        shared_book_queue:this.#state.jobs.filter(job=>job.status==='queued'&&job.shared_dispatch===true&&
+          job.book_task_id&&['start','continue'].includes(job.action)).length,
+        book_power:this.bookPower(),outbox_pending:this.#state.outbox.filter(item=>item.state==='pending').length},
+      devices,books:currentBooks,goals,
+      retention:{current_jobs:this.#state.jobs.length,archived_receipts:this.#state.request_receipts.length,
+        oldest_in_window_at:ordered[0]?.created_at||null,
+        oldest_retained_at:all.slice().sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0))[0]?.created_at||null,
+        total_in_window:relevant.length,returned:timeline.length,truncated:relevant.length>limit,
+        history_note:'Jobs pruned by older releases without request_id were not archived and cannot be reconstructed; this release archives every pruned job.'},
+      timeline
+    };
+  }
   async claim(deviceId) {
     return this.#run(async()=>{
       const now=this.now();
@@ -1719,15 +1871,20 @@ export class FileQueue {
       // extension workers ask Relay for work at the same time.
       if(this.#state.jobs.some(job=>job.device_id===deviceId&&job.status==='claimed'))return null;
       let job=null;
-      // A persistent goal is independent of the older book-start backlog.
-      // Put its due windows first; preserve FIFO order within each group.
+      // Keep safety stops first, then due goals and owner-facing work. Book turns
+      // use the remaining browser capacity; optional tab cleanup drains last.
+      const goals=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id);
+      const foreground=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        !candidate.book_task_id&&candidate.action!=='close'&&
+        !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id));
       const queued=[
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
+        ...goals,
+        ...foreground,
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-          candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id),
-        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-          candidate.action!=='book_stop'&&
-          !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id)),
+          candidate.book_task_id&&['start','continue'].includes(candidate.action)),
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='close'),
       ];
       for(const candidate of queued) {
         const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;

@@ -143,3 +143,40 @@ test('new non-book tasks stay on Mayak while existing conversations remain owner
   assert.equal(queue.deviceStatus('desktop').online,true);
   assert.equal(queue.deviceStatus('fregat').online,true);
 });
+
+
+test('foreground user work and due goals dispatch before book turns and tab cleanup',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'launcher-queue-priority-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const queue=new FileQueue(join(dir,'queue.json'),{
+    desktop:MAYAK_DEVICE_TOKEN,fregat:FREGAT_DEVICE_TOKEN
+  });
+  await queue.initialize();
+  const book=await queue.enqueue({
+    action:'start',prompt:'Read queued test book',device_id:'desktop',
+    slack_thread_url:'https://example.slack.com/archives/C0123456789/p1234567890123456',
+    book:{books:[{ingestion_id:'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaaa',title:'Queue priority book'}],
+      continuation_prompt:'Continue the book'}
+  });
+  const close=await queue.enqueue({action:'close',chat_url:'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc',device_id:'desktop'});
+  const standalone=await queue.enqueue({action:'start',prompt:'Owner-requested standalone task',device_id:'desktop'});
+  const goal=await queue.goalSet({
+    goal_id:'queue-priority-goal',goal_prompt:'Run the due recurring goal.',
+    interval_minutes:60,lanes:[{id:'main'}]
+  });
+
+  let claimed=await queue.claim('desktop');
+  assert.equal(claimed.id,goal.lanes[0].last_job_id,'due goals share the foreground FIFO with standalone tasks');
+  await queue.report('desktop',{job_id:claimed.id,status:'sent',
+    chat_url:'https://chatgpt.com/c/11111111-1111-4111-8111-111111111111'});
+  claimed=await queue.claim('desktop');
+  assert.equal(claimed.id,standalone.id,'owner work is not held behind a book backlog');
+  await queue.report('desktop',{job_id:claimed.id,status:'sent',
+    chat_url:'https://chatgpt.com/c/22222222-2222-4222-8222-222222222222'});
+  claimed=await queue.claim('desktop');
+  assert.equal(claimed.id,book.id,'book work keeps using the shared reader queue after foreground work');
+  await queue.report('desktop',{job_id:claimed.id,status:'sent',
+    chat_url:'https://chatgpt.com/c/33333333-3333-4333-8333-333333333333'});
+  claimed=await queue.claim('desktop');
+  assert.equal(claimed.id,close.id,'optional tab cleanup drains last');
+});

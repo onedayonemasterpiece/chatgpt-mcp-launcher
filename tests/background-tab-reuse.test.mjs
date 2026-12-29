@@ -669,6 +669,21 @@ test('close-chat leaves a tab with a draft or a reply in progress open',async()=
   }
 });
 
+test('close-chat stops after one probe times out at five seconds',async()=>{
+  const f=fixture([{id:52,url:CHAT},{id:53,url:CHAT}],{hangAt:2});
+  const pending=f.execute({action:'close',chat_url:CHAT,id:'close-timeout'});
+  for(let i=0;i<100&&f.deadlines.size===0;i++)await Promise.resolve();
+  assert.equal(f.deadlines.size,1);
+  assert.ok(f.calls.delays.includes(5000),'housekeeping probe is bounded to five seconds');
+  f.fireDeadline();
+  const result=await pending;
+  assert.equal(result.status,'blocked');
+  assert.match(result.message,/inspection failed: Read-only browser inspection timed out/);
+  assert.deepEqual(f.calls.injections,[52,52],'the next matching tab is not probed after the first timeout');
+  assert.equal(f.calls.removed,undefined,'an unreadable tab is never closed');
+  f.releaseScript();
+});
+
 test('close-chat with no open tab is simply done',async()=>{
   const f=fixture([{id:43,url:OTHER}]);
   const result=await f.execute({action:'close',chat_url:CHAT,id:'close-3'});
