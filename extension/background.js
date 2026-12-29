@@ -171,6 +171,44 @@ function isNewChatTab(url) {
   try {const u=new URL(url);return u.origin==='https://chatgpt.com' && u.pathname==='/' && !u.search && !u.hash;}
   catch {return false;}
 }
+const GOAL_TAB_GROUP_COLORS=['blue','red','purple','cyan','orange','pink','yellow'];
+function goalTabGroupTitle(goalId) {
+  return String(goalId).split(/[-_]+/).filter(Boolean)
+    .map(part=>part.length<=3?part.toUpperCase():part[0].toUpperCase()+part.slice(1))
+    .join(' ').slice(0,80)||'Цель';
+}
+function tabGroupSpec(job) {
+  if(job?.book_task_id)return {title:'Импорт книг',color:'green'};
+  if(typeof job?.goal_id==='string'&&job.goal_id&&
+    typeof job?.goal_lane_id==='string'&&job.goal_lane_id) {
+    let hash=0;
+    for(const char of job.goal_id)hash=(Math.imul(hash,31)+char.charCodeAt(0))>>>0;
+    return {title:goalTabGroupTitle(job.goal_id),
+      color:GOAL_TAB_GROUP_COLORS[hash%GOAL_TAB_GROUP_COLORS.length]};
+  }
+  return null;
+}
+async function groupChatTab(job,tab) {
+  const spec=tabGroupSpec(job);
+  if(!spec||!Number.isInteger(tab?.id)||!Number.isInteger(tab?.windowId)||
+    typeof chrome.tabs.group!=='function'||
+    typeof chrome.tabGroups?.query!=='function'||
+    typeof chrome.tabGroups?.update!=='function')return tab;
+  try {
+    // Group IDs are scoped to a Chrome session/window; resolve by title in the
+    // tab's own window so restored sessions never depend on persisted group IDs.
+    const groups=await chrome.tabGroups.query({windowId:tab.windowId});
+    const existing=groups.find(group=>group.title===spec.title);
+    let groupId=Number.isInteger(existing?.id)?existing.id:null;
+    if(groupId===null)groupId=await chrome.tabs.group({tabIds:[tab.id]});
+    else if(tab.groupId!==groupId)await chrome.tabs.group({tabIds:[tab.id],groupId});
+    await chrome.tabGroups.update(groupId,{title:spec.title,color:spec.color});
+    return {...tab,groupId};
+  } catch {
+    // Tab grouping is an organizational enhancement, never a delivery gate.
+    return tab;
+  }
+}
 async function openChatTab(job,{fresh=false}={}) {
   // Reuse only a matching conversation, or a New chat tab whose composer is
   // positively confirmed empty. Never navigate an unrelated ChatGPT tab.
@@ -197,12 +235,14 @@ async function openChatTab(job,{fresh=false}={}) {
       match=candidates.find(t=>Number.isInteger(t.id) && sameConversationUrl(t.url,job.chat_url));
     }
     if(match) {
+      const grouped=await groupChatTab(job,match);
       await chrome.tabs.update(match.id,{active:true});
       if(Number.isInteger(match.windowId)) await chrome.windows.update(match.windowId,{focused:true});
-      return {...match,reused:true};
+      return {...grouped,reused:true};
     }
   }
   const tab=await chrome.tabs.create({url:job.action==='start'?'https://chatgpt.com/':job.chat_url,active:true});
+  await groupChatTab(job,tab);
   // An active tab can still belong to an unfocused Chrome window.
   if(Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId,{focused:true});
   return tab;
@@ -395,7 +435,7 @@ async function execute(job) {
     const tabs=(await chrome.tabs.query({url:'https://chatgpt.com/*'}))
       .filter(t=>Number.isInteger(t.id)&&sameConversationUrl(t.url,job.chat_url));
     if(tabs.length>1)return {status:'blocked',chat_url:job.chat_url,message:'Exact book tab is ambiguous'};
-    const tab=tabs[0]||await openChatTab(job);
+    const tab=tabs[0]?await groupChatTab(job,tabs[0]):await openChatTab(job);
     await awaitTab(tab.id);
     const observed=(await runDriver(driverScript(),tab,job))?.result;
     if(!observed||!['stopped','read','blocked','needs_review'].includes(observed.status))

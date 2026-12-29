@@ -58,6 +58,17 @@ function isValidBase(raw) {
   }
   return u;
 }
+async function showTabGroupPermission() {
+  const button=$('enableTabGroups'),label=$('tabGroupPermission');
+  if(typeof chrome.permissions?.contains!=='function') {
+    label.textContent='этот Chrome не поддерживает проверку разрешения';
+    button.hidden=true;
+    return;
+  }
+  const granted=await chrome.permissions.contains({permissions:['tabGroups']});
+  label.textContent=granted?'включено':'не включено';
+  button.hidden=granted||typeof chrome.permissions?.request!=='function';
+}
 async function showVersion() {
   const info=await chrome.runtime.sendMessage({type:'GET_VERSION'});
   if(!info || info.error) throw new Error(info?.error || 'Версия недоступна');
@@ -75,6 +86,10 @@ async function showVersion() {
     (updater.checked_at ? ' Проверено: '+updater.checked_at : '');
   $('heartbeatStatus').textContent=info.last_connection_error ?
     'Ошибка: '+info.last_connection_error : (info.last_heartbeat_at || 'нет подтверждения');
+  try {await showTabGroupPermission();} catch(err) {
+    $('tabGroupPermission').textContent='проверка недоступна';
+    $('enableTabGroups').hidden=true;
+  }
 }
 async function init() {
   const {config,lastResult,lastError,pendingReport}=await chrome.storage.local.get(['config','lastResult','lastError','pendingReport']);
@@ -87,6 +102,21 @@ async function init() {
   else if(lastError) status('Ошибка связи: '+lastError.message);
   try {await showVersion();} catch(err) {status('Ошибка сведений о версии: '+err.message);}
 }
+$('enableTabGroups').addEventListener('click',async()=>{
+  const button=$('enableTabGroups');
+  button.disabled=true;
+  try {
+    if(typeof chrome.permissions?.request!=='function')
+      throw new Error('Этот Chrome не поддерживает запрос дополнительного разрешения');
+    // Optional permission is requested only from this explicit user gesture.
+    const granted=await chrome.permissions.request({permissions:['tabGroups']});
+    if(!granted) status('Разрешение не предоставлено. Launcher продолжит открывать вкладки без групп.');
+    else status('Группы вкладок включены. Новые и повторно открываемые вкладки будут распределяться по целям.');
+    await showTabGroupPermission();
+  } catch(err) {
+    status('Не удалось включить группы вкладок: '+err.message);
+  } finally {button.disabled=false;}
+});
 $('save').addEventListener('click',async()=>{
   $('save').disabled=true;
   try {

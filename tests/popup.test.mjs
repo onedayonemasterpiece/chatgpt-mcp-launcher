@@ -5,22 +5,36 @@ import {runInNewContext} from 'node:vm';
 
 const src=await readFile(new URL('../extension/popup.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../extension/popup.html',import.meta.url),'utf8');
+const manifest=JSON.parse(await readFile(new URL('../extension/manifest.json',import.meta.url),'utf8'));
+
+test('tabGroups remains optional so an update never disables an older installed extension',()=>{
+ assert.ok(!manifest.permissions.includes('tabGroups'),'do not add a required permission during automatic update');
+ assert.ok(manifest.optional_permissions.includes('tabGroups'),'tab grouping is opt-in');
+});
 
 test('popup requests Chrome match-pattern without port, preserves exact fetch origin',async()=>{
  const elements=new Map();
- for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','updateNow']){
+ for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','tabGroupPermission','enableTabGroups','updateNow']){
    elements.set(id,{value:'',checked:false,disabled:false,textContent:'',handlers:{},
      addEventListener(event,fn){this.handlers[event]=fn;}});
  }
  const popup=id=>elements.get(id);
  const config={};
  const requests=[];
+ const permissionRequests=[];
+ let tabGroupsGranted=false;
  let manualUpdater={state:'current',checked_at:'2026-10-21T13:00:00Z',check_id:'a'.repeat(32),trigger:'scheduled'};
  let runningRevision='a'.repeat(40), installedRevision='a'.repeat(40);
  const callbacks=[];
  const chrome={
    storage:{local:{get:async()=>({}),set:async()=>{}}},
-   permissions:{request:async(req)=>{requests.push(req.origins[0]);return true;}},
+   permissions:{
+     request:async(req)=>{
+       if(req.permissions?.includes('tabGroups')) {permissionRequests.push('tabGroups');tabGroupsGranted=true;return true;}
+       requests.push(req.origins[0]);return true;
+     },
+     contains:async(req)=>req.permissions?.includes('tabGroups')?tabGroupsGranted:false,
+   },
    runtime:{sendMessage:async(msg)=>{
      if(msg.type==='GET_UPDATE_STATUS') return manualUpdater;
      if(msg.type==='GET_VERSION') return {
@@ -49,12 +63,18 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
  assert.equal(popup('installedRevision').textContent,'a'.repeat(40));
  assert.equal(popup('deviceName').textContent,'Маяк');
  assert.equal(popup('deviceCapacity').textContent,' · 11 слотов РКБ');
+ assert.equal(popup('tabGroupPermission').textContent,'не включено');
+ assert.equal(popup('enableTabGroups').hidden,false);
  popup('url').value='https://relay.example.org:8443/path';
  await popup('save').handlers.click();
  assert.equal(requests[1],'https://relay.example.org/*');
  assert.equal(config.url,'https://relay.example.org:8443/path');
  assert.match(html,/id="updateNow"[^>]+href="chatgpt-mcp-update:\/\/check"/);
  assert.equal(typeof popup('updateNow').handlers.click,'function');
+ await popup('enableTabGroups').handlers.click();
+ assert.deepEqual(permissionRequests,['tabGroups'],'tab group permission is requested only after an explicit button click');
+ assert.equal(popup('tabGroupPermission').textContent,'включено');
+ assert.equal(popup('enableTabGroups').hidden,true);
  popup('updateNow').handlers.click();
  assert.match(popup('status').textContent,/Запрашиваю проверку обновлений/);
  assert.equal(callbacks.length,1);
