@@ -91,6 +91,37 @@ async function showVersion() {
     $('enableTabGroups').hidden=true;
   }
 }
+async function showScheduledTasks() {
+  const list=$('scheduledTasks');
+  try {
+    const result=await chrome.runtime.sendMessage({type:'GET_SCHEDULED_TASKS'});
+    const tasks=Array.isArray(result?.tasks)?result.tasks:[];
+    list.replaceChildren();
+    if(!tasks.length) {
+      const empty=document.createElement('div');
+      empty.className='small';
+      empty.textContent='Нет ближайших запусков';
+      list.append(empty);
+      return;
+    }
+    for(const task of tasks) {
+      const row=document.createElement('div');
+      row.className='scheduled-item';
+      const when=document.createElement('time');
+      when.className='scheduled-time';
+      const date=new Date(task.scheduled_at);
+      when.textContent=Number.isFinite(date.getTime()) ?
+        date.toLocaleString('ru-RU',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}) : '—';
+      const label=document.createElement('span');
+      label.className='scheduled-label';
+      label.textContent=typeof task.label==='string'&&task.label.trim()?task.label:'Задача';
+      row.append(when,label);
+      list.append(row);
+    }
+  } catch {
+    list.textContent='Расписание пока недоступно';
+  }
+}
 async function init() {
   const {config,lastResult,lastError,pendingReport}=await chrome.storage.local.get(['config','lastResult','lastError','pendingReport']);
   if(config) {
@@ -101,6 +132,7 @@ async function init() {
   else if(lastResult) status(`${lastResult.status}: ${lastResult.message||''}\n${lastResult.chat_url||''}`);
   else if(lastError) status('Ошибка связи: '+lastError.message);
   try {await showVersion();} catch(err) {status('Ошибка сведений о версии: '+err.message);}
+  await showScheduledTasks();
 }
 $('enableTabGroups').addEventListener('click',async()=>{
   const button=$('enableTabGroups');
@@ -145,6 +177,7 @@ $('poll').addEventListener('click',async()=>{
       result.commands_blocked ? 'Сервер получил версию, но отправка заблокирована до проверки обновления.' :
       result.idle ? 'Связь установлена, очередь пуста.' : JSON.stringify(result,null,2));
     await showVersion();
+    await showScheduledTasks();
   } catch(err) {status('Ошибка: '+err.message);}
   finally {$('poll').disabled=false;}
 });
@@ -160,7 +193,7 @@ $('updateNow').addEventListener('click',()=>{
   manualUpdateTimer=setInterval(()=>watchManualUpdate(),1200);
 });
 $('refresh').addEventListener('click',async()=>{
-  try {await showVersion();} catch(err) {status('Ошибка: '+err.message);}
+  try {await showVersion();await showScheduledTasks();} catch(err) {status('Ошибка: '+err.message);}
 });
 $('exportLog').addEventListener('click',async()=>{
   const button=$('exportLog');
