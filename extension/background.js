@@ -370,8 +370,11 @@ async function closeChat(job,script) {
   let closed=0; const kept=[];
   for(const tab of tabs) {
     let probe=null;
-    try {probe=(await runDriver(script,tab,{action:'probe'}))?.result;}
-    catch(err) {kept.push('inspection failed: '+String(err?.message||err).slice(0,350));continue;}
+    try {probe=(await runDriver(script,tab,{action:'probe'},{timeoutMs:5000}))?.result;}
+    catch(err) {
+      kept.push('inspection failed: '+String(err?.message||err).slice(0,350));
+      break; // Optional cleanup must release this profile when an exact-tab probe stalls.
+    }
     if(!probe) kept.push('page not ready');
     else if(probe.draft) kept.push('unsent draft');
     else if(probe.answering) kept.push('ChatGPT still answering');
