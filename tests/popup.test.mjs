@@ -14,8 +14,8 @@ test('tabGroups remains optional so an update never disables an older installed 
 
 test('popup requests Chrome match-pattern without port, preserves exact fetch origin',async()=>{
  const elements=new Map();
- for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','tabGroupPermission','enableTabGroups','updateNow','exportLog','logInfo']){
-   elements.set(id,{value:'',checked:false,disabled:false,textContent:'',handlers:{},
+ for(const id of ['url','device','token','enabled','save','poll','status','refresh','deviceName','deviceCapacity','activeRevision','installedRevision','manifestVersion','integrity','updateStatus','heartbeatStatus','tabGroupPermission','enableTabGroups','updateNow','exportLog','logInfo','scheduledTasks']){
+   elements.set(id,{value:'',checked:false,disabled:false,textContent:'',handlers:{},children:[],append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=[...nodes];},
      addEventListener(event,fn){this.handlers[event]=fn;}});
  }
  const popup=id=>elements.get(id);
@@ -47,9 +47,13 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
        events:[{event:'worker_boot',sequence:1},{event:'poll_response',sequence:2}],
      };
      if(msg.type==='GET_UPDATE_STATUS') return manualUpdater;
+     if(msg.type==='GET_SCHEDULED_TASKS') return {tasks:[
+       {scheduled_at:'2099-01-03T08:30:00.000Z',label:'Цель: rkb-comments · comments'},
+       {scheduled_at:'2099-01-03T09:00:00.000Z',label:'Тестовая задача'},
+     ]};
      if(msg.type==='GET_VERSION') return {
        active_revision:runningRevision,installed_revision:installedRevision,
-       manifest_version:'0.4.0',runtime_integrity:'ok',
+       manifest_version:'0.4.1',runtime_integrity:'ok',
        device_name:'Маяк',book_slots:11,
        updater:manualUpdater,
        last_heartbeat_at:'2026-10-21T13:01:00Z'
@@ -58,7 +62,7 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
      return {ok:true};
    }},
  };
- runInNewContext(src,{chrome,document:{getElementById:popup,createElement:()=>link,body:{appendChild:()=>{}}},
+ runInNewContext(src,{chrome,document:{getElementById:popup,createElement:tag=>tag==='a'?link:{tagName:tag,className:'',textContent:'',children:[],append(...nodes){this.children.push(...nodes);}},body:{appendChild:()=>{}}},
    URL:TestURL,Blob,console,setTimeout:fn=>{fn();return 1;},
    setInterval:fn=>{callbacks.push(fn);return callbacks.length;},clearInterval:()=>{}});
  popup('url').value='http://127.0.0.1:8177';
@@ -75,6 +79,10 @@ test('popup requests Chrome match-pattern without port, preserves exact fetch or
  assert.equal(popup('deviceName').textContent,'Маяк');
  assert.equal(popup('deviceCapacity').textContent,' · 11 слотов РКБ');
  assert.equal(popup('tabGroupPermission').textContent,'не включено');
+ await popup('refresh').handlers.click();
+ assert.equal(popup('scheduledTasks').children.length,2,'popup lists upcoming scheduled tasks');
+ assert.ok(popup('scheduledTasks').children[0].children[0].textContent.length>0,'scheduled time is visible');
+ assert.equal(popup('scheduledTasks').children[0].children[1].textContent,'Цель: rkb-comments · comments');
  assert.equal(popup('enableTabGroups').hidden,false);
  popup('url').value='https://relay.example.org:8443/path';
  await popup('save').handlers.click();
