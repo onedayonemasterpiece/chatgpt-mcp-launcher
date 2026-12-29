@@ -8,6 +8,10 @@ const source=await readFile(new URL('../extension/background.js',import.meta.url
 const driver=await readFile(new URL('../extension/page-driver.js',import.meta.url));
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const REV='a'.repeat(40);
+const waitFor=async predicate=>{
+  for(let i=0;i<100;i++) {if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}
+  throw new Error('test condition did not become true');
+};
 function fixture() {
   const state={config:{enabled:false,url:'https://relay.example.org',deviceId:'desktop',token:'x'.repeat(40)}};
   const events={heartbeats:[],polls:0,reloads:0};
@@ -64,6 +68,7 @@ test('running worker SHA is distinct from disk marker and posted when disabled',
   const result=await f.sandbox.poll();
   assert.equal(result.commands_disabled,true);
   assert.equal(f.events.polls,0,'disabled mode never claims work');
+  await waitFor(()=>f.events.heartbeats.length===1);
   assert.equal(f.events.heartbeats.length,1);
   assert.equal(f.events.heartbeats[0].active_revision,REV);
   assert.equal(f.events.heartbeats[0].installed_revision,REV);
@@ -73,6 +78,7 @@ test('running worker SHA is distinct from disk marker and posted when disabled',
   const again=await f.sandbox.poll();
   assert.equal(again.idle,true);
   assert.equal(f.events.polls,1);
+  await waitFor(()=>f.events.heartbeats.length>=2);
   f.setInstalled('b'.repeat(40));
   const mismatch=await f.sandbox.poll();
   assert.equal(mismatch.commands_blocked,true);

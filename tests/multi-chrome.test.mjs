@@ -158,7 +158,8 @@ test('foreground user work and due goals dispatch before book turns and tab clea
     book:{books:[{ingestion_id:'aaaaaaaa-bbbb-4aaa-8aaa-aaaaaaaaaaaa',title:'Queue priority book'}],
       continuation_prompt:'Continue the book'}
   });
-  const close=await queue.enqueue({action:'close',chat_url:'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc',device_id:'desktop'});
+  await assert.rejects(queue.enqueue({action:'close',chat_url:'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc',device_id:'desktop'}),
+    /Invalid action/,'tab cleanup is local Chrome housekeeping and cannot enter Relay dispatch');
   const standalone=await queue.enqueue({action:'start',prompt:'Owner-requested standalone task',device_id:'desktop'});
   const goal=await queue.goalSet({
     goal_id:'queue-priority-goal',goal_prompt:'Run the due recurring goal.',
@@ -178,5 +179,5 @@ test('foreground user work and due goals dispatch before book turns and tab clea
   await queue.report('desktop',{job_id:claimed.id,status:'sent',
     chat_url:'https://chatgpt.com/c/33333333-3333-4333-8333-333333333333'});
   claimed=await queue.claim('desktop');
-  assert.equal(claimed.id,close.id,'optional tab cleanup drains last');
+  assert.equal(claimed,null,'no Relay close job is left after foreground and book work');
 });

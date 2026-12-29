@@ -494,7 +494,7 @@ test('ordered books: only RKB finalized/done moves to next NEW chat, finally sto
   assert.equal(recovered.pendingBookNotices().length,0);
 });
 
-test('retired book tabs close after confirmed replacement or finalization, with durable busy retry',async t=>{
+test('retired book tab cleanup is local; Relay never creates or reports close jobs',async t=>{
   const f=await fixture(t);
   const first=await f.start();
   await f.deliver(first);
@@ -502,39 +502,21 @@ test('retired book tabs close after confirmed replacement or finalization, with 
   f.advance(21*60_000);
   await f.activity(first,'staged',oldOp);
   await f.q.tick();
-  await f.q.closeRetiredBookChats();
   const replacement=await f.q.claim('desktop');
   assert.equal(replacement.action,'start');
-  assert.equal(await f.q.claim('desktop'),null,'unconfirmed replacement keeps predecessor tab');
+  assert.equal(await f.q.claim('desktop'),null,'the browser executor remains exclusive in legacy poll mode');
   await f.q.report('desktop',{job_id:replacement.id,status:'sent',chat_url:NEXT});
-  await f.q.closeRetiredBookChats();
-  const close=await f.q.claim('desktop');
-  assert.equal(close.action,'close');
-  assert.equal(close.chat_url,CHAT);
-  await f.q.closeRetiredBookChats();
-  assert.equal(await f.q.claim('desktop'),null,'only one pending close');
-  await f.q.report('desktop',{job_id:close.id,status:'blocked',chat_url:CHAT,message:'ChatGPT still answering'});
-  const recovered=new FileQueue(f.file,{desktop:DEVICE},{now:f.now});
-  await recovered.initialize();
-  f.advance(60_000);await recovered.closeRetiredBookChats();
-  assert.equal(await recovered.claim('desktop'),null,'minute metadata polls do not increase busy-tab close retries');
-  f.advance(4*60_000);
-  await recovered.closeRetiredBookChats();
-  const retry=await recovered.claim('desktop');
-  assert.equal(retry.action,'close');
-  assert.equal(retry.chat_url,CHAT);
-  await recovered.report('desktop',{job_id:retry.id,status:'closed',chat_url:CHAT});
-  await recovered.closeRetiredBookChats();
-  assert.equal(await recovered.claim('desktop'),null,'closed predecessor and active current tab stay untouched');
-  await recovered.bookActivity({book_task_id:first.job_id,state:'finalized',next_action:'done'});
-  await recovered.tick();
-  await recovered.closeRetiredBookChats();
-  const finished=await recovered.claim('desktop');
-  assert.equal(finished.action,'close');
-  assert.equal(finished.chat_url,NEXT,'finalization retires the last reader tab');
-  await recovered.report('desktop',{job_id:finished.id,status:'blocked',chat_url:NEXT,message:'Tab left open: unsent draft'});
-  await recovered.closeRetiredBookChats();
-  assert.equal(await recovered.claim('desktop'),null,'owner draft is left alone without repeated probes');
+  await f.q.bookActivity({book_task_id:first.job_id,state:'finalized',next_action:'done'});
+  await f.q.tick();
+  assert.equal(await f.q.claim('desktop'),null,'finalization does not enqueue a browser housekeeping task');
+  await assert.rejects(
+    f.q.enqueue({action:'close',chat_url:CHAT,device_id:'desktop'}),
+    /Invalid action/,
+    'close is not part of the Relay action contract'
+  );
+  const saved=JSON.parse(await readFile(f.file,'utf8'));
+  assert.equal(saved.jobs.some(job=>job.action==='close'),false);
+  assert.equal(typeof f.q.closeRetiredBookChats,'undefined');
 });
 
 test('two confirmed replacements without a new RKB operation emit ONE warning, stay active, throttle 20min',async t=>{
@@ -1127,12 +1109,11 @@ test('a completed book report refreshes stale activity before another continuati
     await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(calls,2,'existing timer refreshes without waiting five minutes');
   assert.equal(queue.status(first.job_id).book_task.state,'done');
-  let retired;
-  for(let i=0;i<100&&!retired;i++) {
-    retired=await queue.claim('desktop');
-    if(!retired)await new Promise(resolve=>setTimeout(resolve,20));
-  }
-  assert.equal(retired?.action,'close','completed reader tab is retired');
+  assert.equal(await queue.claim('desktop'),null,
+    'completed reader tab housekeeping is local to Chrome and never consumes a Relay claim');
+  const persisted=JSON.parse(await readFile(join(dir,'state.json'),'utf8'));
+  assert.equal(persisted.jobs.some(job=>job.action==='close'),false,
+    'completed reader tabs are never represented as Relay close jobs');
 });
 
 

@@ -2,6 +2,7 @@
 (() => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   async function reportPageStage(job,stage,phase,extra={}) {
+    if(job?.local_housekeeping===true)return;
     try {
       const send=globalThis.chrome?.runtime?.sendMessage;
       if(typeof send==='function') {
