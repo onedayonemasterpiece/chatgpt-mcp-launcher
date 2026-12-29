@@ -23,7 +23,7 @@ function fixture(openTabs=[],opts={}) {
     storage:{local:{get:async()=>({...state}),set:async value=>Object.assign(state,value)}},
     alarms:{create:async(name,info)=>{calls.alarms.push({name,...info});},clear:async name=>{calls.alarms.push({name,cleared:true});},onAlarm:{addListener:()=>{}}},
     runtime:{getURL:()=>'',reload:()=>{},onInstalled:{addListener:()=>{}},
-      onStartup:{addListener:()=>{}},onMessage:{addListener:()=>{}}},
+      onStartup:{addListener:()=>{}},onMessage:{addListener:fn=>{calls.messageListener=fn;}}},
     tabs:{
       query:async()=>[...tabs.values()],
       update:async(id,params)=>{calls.updated.push({id,...params});return tabs.get(id);},
@@ -848,6 +848,25 @@ test('idle local housekeeping runs while a future task waits, without Relay or b
   for(let i=0;i<100&&!(f.calls.removed||[]).includes(21);i++)await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(f.calls.removed,[21],
     'idle cleanup runs locally while Relay is unavailable and a scheduled task is waiting');
+});
+
+test('popup reads upcoming scheduled tasks from the existing durable local queue',async()=>{
+  const first=Date.now()+5*60_000,second=Date.now()+10*60_000;
+  const f=fixture([],{state:{launcherTaskQueue:[
+    {id:'goal-later',action:'start',scheduled_at:new Date(second).toISOString(),
+      goal_id:'rkb-comments',goal_lane_id:'comments',prompt:'Full goal prompt'},
+    {id:'independent-soon',action:'start',scheduled_at:new Date(first).toISOString(),
+      prompt:'Daily AI recap\\nLonger task instructions'},
+    {id:'already-due',action:'start',scheduled_at:new Date(Date.now()-60_000).toISOString(),
+      prompt:'Already due'},
+  ]}});
+  let response;
+  f.calls.messageListener({type:'GET_SCHEDULED_TASKS'},{},value=>{response=value;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(response.tasks.map(item=>item.label),[
+    'Daily AI recap','Цель: rkb-comments · comments',
+  ]);
+  assert.deepEqual(response.tasks.map(item=>Date.parse(item.scheduled_at)),[first,second]);
 });
 
 test('a Relay cancellation removes a future local task before its scheduled time',async()=>{
