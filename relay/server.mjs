@@ -18,6 +18,7 @@ const INSTRUCTIONS = [
   '3. Follow-up: chatgpt_continue(chat_ref = chat_id, prompt). The launcher permits at most FIVE delivered continuations per real chat_id; at count 5, or whenever an old count is unknown/missing/null, this call automatically creates ONE new ChatGPT chat with context. Follow the NEW chat_id in chatgpt_task_status. A new start begins at count 0.',
   '4. With two Chrome profiles connected, every new non-book chatgpt_start and every persistent-goal window is pinned to Mayak (desktop), even when launcher/device_id requests Fregat. RKB book imports keep their shared, load-balanced queue across both profiles. For a known existing conversation, continue/open/read/close automatically resolve its owning profile; an explicit different profile is rejected. chatgpt_list_devices shows both profiles and their online/update/slot status. Each profile has its own device token; both ChatGPT accounts use the same MCP connection.',
   '5. Lost a chat_id: chatgpt_list_chats.',
+  'Fleet-wide operations: chatgpt_activity_log(window_minutes, limit) returns one timeline and summary for book imports, persistent goals, independent tasks and browser housekeeping. Use it to diagnose queue/load instead of reconstructing the picture from individual task_status calls.',
   'Autonomous RKB books: chatgpt_start(book: {books:[{ingestion_id, title}], continuation_prompt}) keeps an ordered list; each book title is required and appears in every prompt/status. RKB import activity (not ChatGPT/model) determines book finalization/blocker. Completion of a ChatGPT turn can start another turn; after RKB finalized/done the next book starts in a new chat. A retired predecessor tab is closed after its replacement is delivered and the old turn is released; tabs still answering remain open. Two replacement chats without RKB operations produce one factual Slack alert.',
   '6. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
   'Events: subscribe to chatgpt_launcher.job_update to be woken when a job finishes, is blocked/failed/needs review/expired, its tab is closed, or the agent goes silent. execution separates work from delivery: awaiting_confirmation, started, progress, page_completed (read-only observation, not model done), done, failed, unconfirmed (no confirmation).',
@@ -68,6 +69,14 @@ const TOOL_LIST = [
   {
     name:'chatgpt_task_status', description:'Status by job_id: queued/claimed, sent, read, opened, blocked (nothing sent), expired (never claimed), needs_review (may be sent; reconcile before any repeat/continue), failed. Exposes current chat_id/chat_url, continuation_count (integer 0..5 or null unknown), and for automatic new-chat handoff previous_chat_url plus delivery_action=start; model_status is separate. Never invent a new chat ID; no in-flight job stays claimed over 15 min.',
     inputSchema:{type:'object',properties:{job_id:{type:'string',description:'job_id returned by start/continue/read_reply/open.'}},required:['job_id'],additionalProperties:false},
+  },
+  {
+    name:'chatgpt_activity_log',
+    description:'One fleet-wide operational view, not a per-job lookup. Summarizes the recent queue and chronological timeline across RKB imports, persistent goals, independent tasks and internal browser operations. Shows per-device load, queue age, queue-wait time, browser-action time, model-work time, book progress and goal cadence. It omits prompts and reply text. Use this for overall Launcher diagnosis.',
+    inputSchema:{type:'object',properties:{
+      window_minutes:{type:'integer',minimum:1,maximum:1440,description:'Look-back window in minutes; defaults to 60, maximum 24 hours.'},
+      limit:{type:'integer',minimum:1,maximum:300,description:'Maximum timeline rows; summary covers the full window. Defaults to 200.'}
+    },additionalProperties:false},
   },
   {
     name:'chatgpt_list_chats',description:'Known ChatGPT conversations with chat_id/url, persistent continuation_count (0..5, null for legacy unknown), and previous_chat_url/successor_chat_url when a new chat was created. No message text. Never infer unknown counts from old jobs.',
@@ -373,6 +382,8 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
               value=queue.deviceStatus(selectDevice(args));
             } else if (name==='chatgpt_list_devices') {
               value=queue.listDevices();
+            } else if (name==='chatgpt_activity_log') {
+              value=queue.activityLog({window_minutes:args.window_minutes??60,limit:args.limit??200});
             } else if (name==='chatgpt_task_status') {
               if (!args.job_id) throw new Error('job_id is required');
               value=queue.status(args.job_id);
