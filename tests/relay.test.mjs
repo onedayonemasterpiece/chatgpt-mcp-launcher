@@ -29,7 +29,7 @@ test('MCP -> local Chrome queue protocol, idempotency, security, persistence',as
  assert.equal(out.status,200);
  assert.equal(out.data.result.serverInfo.name,'chatgpt-local-chrome-launcher');
  out=await req('/mcp','POST',rpc('tools/list',{}),headers);
- assert.deepEqual(out.data.result.tools.map(t=>t.name),['chatgpt_start','chatgpt_continue','chatgpt_read_reply','chatgpt_reconcile','chatgpt_task_status','chatgpt_list_chats','chatgpt_retry','chatgpt_close_chat','chatgpt_open','chatgpt_refresh_plugin_tools','chatgpt_coordination_set','chatgpt_coordination_close','chatgpt_goal_set','chatgpt_goal_status','chatgpt_report','chatgpt_device_status','chatgpt_list_devices']);
+ assert.deepEqual(out.data.result.tools.map(t=>t.name),['chatgpt_start','chatgpt_continue','chatgpt_read_reply','chatgpt_reconcile','chatgpt_task_status','chatgpt_activity_log','chatgpt_list_chats','chatgpt_retry','chatgpt_close_chat','chatgpt_open','chatgpt_refresh_plugin_tools','chatgpt_coordination_set','chatgpt_coordination_close','chatgpt_goal_set','chatgpt_goal_status','chatgpt_report','chatgpt_device_status','chatgpt_list_devices']);
  out=await req('/mcp','POST',rpc('tools/call',{name:'chatgpt_start',arguments:{prompt:'Check the project',effort:'xhigh',device_id:'desktop',request_id:'test-1'}}),headers);
  const job=JSON.parse(out.data.result.content[0].text);
  assert.equal(job.status,'queued');
@@ -67,6 +67,16 @@ test('MCP -> local Chrome queue protocol, idempotency, security, persistence',as
  assert.equal((await req('/device/report','POST',JSON.stringify(report),{...devHeaders,'Content-Type':'application/json'})).status,200); // ack retry
  out=await req('/mcp','POST',rpc('tools/call',{name:'chatgpt_task_status',arguments:{job_id:job.id}}),headers);
  assert.equal(JSON.parse(out.data.result.content[0].text).result_chat_url,chatUrl);
+ out=await req('/mcp','POST',rpc('tools/call',{name:'chatgpt_activity_log',arguments:{window_minutes:60,limit:50}}),headers);
+ const fleet=JSON.parse(out.data.result.content[0].text);
+ assert.equal(fleet.window.minutes,60);
+ assert.ok(fleet.summary.by_category.independent_task.jobs>=1);
+ const timelineJob=fleet.timeline.find(item=>item.job_id===job.id);
+ assert.equal(timelineJob.category,'independent_task');
+ assert.equal(timelineJob.status,'sent');
+ assert.ok(timelineJob.timing_ms.queue_wait_ms>=0);
+ assert.equal(fleet.devices[0].name,'Маяк');
+ assert.equal(JSON.stringify(fleet).includes('Check the project'),false,'fleet log never exposes prompts');
  assert.equal((await req('/mcp','POST',rpc('tools/list',{}),{'Content-Type':'application/json'})).status,401);
  assert.equal((await req('/mcp','POST',rpc('tools/list',{}),{...headers,Origin:'https://evil.example'})).status,403);
  await queue.modelReport({job_id:job.id,status:'done',summary:'initial task finished'});
