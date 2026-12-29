@@ -22,7 +22,7 @@ test('existing desktop device token is preserved and its display name becomes М
   assert.equal(device.book_slots,11);
 });
 
-test('two Chrome profiles are online and each claims only its own MCP job',async t=>{
+test('new non-book tasks stay on Mayak while existing conversations remain owner-bound',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'launcher-multi-chrome-'));
   const {server,queue}=await makeRelay({
     file:join(dir,'queue.json'),
@@ -78,13 +78,14 @@ test('two Chrome profiles are online and each claims only its own MCP job',async
   assert.deepEqual(before.devices.map(device=>device.online),[false,false]);
 
   const mayakJob=await call('chatgpt_start',{
-    prompt:'A task for the first Chrome profile',launcher:'Маяк',request_id:'two-chrome-mayak'
+    prompt:'A task without a device selector',request_id:'two-chrome-mayak'
   });
   const fregatJob=await call('chatgpt_start',{
-    prompt:'A task for the second Chrome profile',launcher:'Фрегат',request_id:'two-chrome-fregat'
+    prompt:'A non-book task explicitly requesting Fregat',launcher:'Фрегат',device_id:'fregat',
+    request_id:'two-chrome-fregat'
   });
   assert.equal(mayakJob.device_id,'desktop');
-  assert.equal(fregatJob.device_id,'fregat');
+  assert.equal(fregatJob.device_id,'desktop','an explicit Fregat selector cannot move a non-book task');
 
   const mayakHeaders=await heartbeat('desktop',MAYAK_DEVICE_TOKEN,'a'.repeat(40));
   const fregatHeaders=await heartbeat('fregat',FREGAT_DEVICE_TOKEN,'b'.repeat(40));
@@ -98,77 +99,47 @@ test('two Chrome profiles are online and each claims only its own MCP job',async
   assert.equal(fregatStatus.active_revision,'b'.repeat(40));
 
   const mayakClaim=await claim(mayakHeaders);
-  const fregatClaim=await claim(fregatHeaders);
   assert.equal(mayakClaim.id,mayakJob.job_id);
-  assert.equal(fregatClaim.id,fregatJob.job_id);
   assert.equal(mayakClaim.device_id,'desktop');
-  assert.equal(fregatClaim.device_id,'fregat');
+  assert.equal(await claim(fregatHeaders),null,'Fregat cannot claim queued non-book starts');
   await sent(mayakHeaders,mayakClaim,'https://chatgpt.com/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
-  await sent(fregatHeaders,fregatClaim,'https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
 
-  assert.equal((await call('chatgpt_task_status',{job_id:mayakJob.job_id})).status,'sent');
-  assert.equal((await call('chatgpt_task_status',{job_id:fregatJob.job_id})).status,'sent');
+  const secondMayakClaim=await claim(mayakHeaders);
+  assert.equal(secondMayakClaim.id,fregatJob.job_id,'Mayak drains the next non-book start');
+  assert.equal(secondMayakClaim.device_id,'desktop');
+  await sent(mayakHeaders,secondMayakClaim,'https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
 
-  // Both independent starts enter one shared queue. A profile that becomes
-  // ready first may claim a start initially balanced toward the other profile.
-  const autoMayak=await call('chatgpt_start',{prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'});
-  const autoFregat=await call('chatgpt_start',{prompt:'Automatically routed start two',request_id:'two-chrome-auto-2'});
-  const autoMayakReplay=await call('chatgpt_start',{prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'});
-  assert.equal(autoMayak.device_id,'desktop','an idle tie deterministically prefers Mayak');
-  assert.equal(autoFregat.device_id,'fregat','the next start prefers the other idle profile');
-  assert.equal(autoMayakReplay.job_id,autoMayak.job_id);
-  assert.equal(autoMayakReplay.device_id,'desktop','a replay before claim preserves the queued preference');
+  const mayakTaskStatus=await call('chatgpt_task_status',{job_id:mayakJob.job_id});
+  const fregatTaskStatus=await call('chatgpt_task_status',{job_id:fregatJob.job_id});
+  assert.equal(mayakTaskStatus.status,'sent');
+  assert.equal(fregatTaskStatus.status,'sent');
+  assert.equal(fregatTaskStatus.device_id,'desktop');
+  await queue.modelReport({job_id:fregatJob.job_id,status:'done',summary:'Fixture task completed.'});
 
-  // Fregat polls first and steals Mayak's waiting start. Its next poll must
-  // not claim a second action while the first is still executing; Mayak can
-  // independently claim the remaining shared start.
-  const autoMayakClaim=await claim(fregatHeaders);
-  assert.equal(autoMayakClaim.id,autoMayak.job_id);
-  assert.equal(await claim(fregatHeaders),null,'one in-flight browser action per profile');
-  const autoFregatClaim=await claim(mayakHeaders);
-  assert.equal(autoFregatClaim.id,autoFregat.job_id);
-  const healthResponse=await fetch(base+'/health');
-  assert.equal(healthResponse.status,200);
-  const health=await healthResponse.json();
-  assert.equal(health.claimed,2,'two independent profiles may execute concurrently');
-  assert.equal(health.queued,0);
-  assert.equal(autoFregatClaim.id,autoFregat.job_id);
-  assert.equal(autoMayakClaim.device_id,'fregat');
-  assert.equal(autoFregatClaim.device_id,'desktop');
-  const autoMayakAfterClaim=await call('chatgpt_start',{
-    prompt:'Automatically routed start one',request_id:'two-chrome-auto-1'
+  const goal=await call('chatgpt_goal_set',{
+    goal_id:'explicit-fregat-goal',goal_prompt:'Fixture goal routing check.',
+    interval_minutes:60,enabled:false,launcher:'Фрегат',device_id:'fregat',lanes:[{id:'main'}]
   });
-  assert.equal(autoMayakAfterClaim.job_id,autoMayak.job_id);
-  assert.equal(autoMayakAfterClaim.device_id,'fregat','idempotent replay follows the profile that actually claimed the start');
-  await sent(fregatHeaders,autoMayakClaim,'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc');
-  await sent(mayakHeaders,autoFregatClaim,'https://chatgpt.com/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  assert.equal(goal.device_id,'desktop','goal_set selectors cannot route a goal to Fregat');
 
-  const autoMayakStatus=await call('chatgpt_task_status',{job_id:autoMayak.job_id});
-  const autoFregatStatus=await call('chatgpt_task_status',{job_id:autoFregat.job_id});
-  assert.equal(autoMayakStatus.status,'sent');
-  assert.equal(autoMayakStatus.device_id,'fregat');
-  assert.equal(autoFregatStatus.status,'sent');
-  assert.equal(autoFregatStatus.device_id,'desktop');
-  await queue.modelReport({job_id:autoFregat.job_id,status:'done'});
-
-  // Later operations resolve the actual claimant's chat owner. A mismatch
-  // cannot move the conversation back to the profile originally preferred.
+  // The actual profile owner remains authoritative for later conversation work.
   const mayakContinue=await call('chatgpt_continue',{
-    chat_ref:autoFregatStatus.chat_id,prompt:'Continue the Mayak conversation',request_id:'two-chrome-mayak-continue'
+    chat_url:'https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    prompt:'Continue the Mayak conversation',request_id:'two-chrome-mayak-continue'
   });
   assert.equal(mayakContinue.device_id,'desktop');
   const wrongProfile=await call('chatgpt_continue',{
-    chat_ref:autoFregatStatus.chat_id,prompt:'Wrong profile must be rejected',launcher:'Фрегат',
-    request_id:'two-chrome-wrong-owner'
+    chat_url:'https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    prompt:'Wrong profile must be rejected',launcher:'Фрегат',request_id:'two-chrome-wrong-owner'
   });
   assert.match(wrongProfile.error,/Conversation belongs to Chrome profile desktop/);
   const mayakContinueClaim=await claim(mayakHeaders);
   assert.equal(mayakContinueClaim.id,mayakContinue.job_id);
-  await sent(mayakHeaders,mayakContinueClaim,'https://chatgpt.com/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  await sent(mayakHeaders,mayakContinueClaim,'https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
   assert.equal((await call('chatgpt_task_status',{job_id:mayakContinue.job_id})).status,'sent');
 
   assert.equal((await call('chatgpt_list_chats',{launcher:'Маяк'})).total,2);
-  assert.equal((await call('chatgpt_list_chats',{launcher:'Фрегат'})).total,2);
+  assert.equal((await call('chatgpt_list_chats',{launcher:'Фрегат'})).total,0);
   assert.equal(queue.deviceStatus('desktop').online,true);
   assert.equal(queue.deviceStatus('fregat').online,true);
 });

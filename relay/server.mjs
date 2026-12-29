@@ -16,21 +16,21 @@ const INSTRUCTIONS = [
   '1. New conversation: chatgpt_start(prompt). Then call chatgpt_task_status(job_id) every ~20 s until status is no longer queued/claimed. On "sent" keep chat_id: it identifies this conversation from now on.',
   '2. Result: ChatGPT itself reports back through MCP. chatgpt_task_status(job_id) shows model_status (started, then done/failed) and model_summary. Fallback if it never reports: chatgpt_read_reply(chat_ref = chat_id). For needs_review or unconfirmed execution, use chatgpt_reconcile(job_id): read-only proof of the exact job marker and (if observable) its finished assistant reply. Page completion is separate from model done; no proof keeps uncertainty.',
   '3. Follow-up: chatgpt_continue(chat_ref = chat_id, prompt). The launcher permits at most FIVE delivered continuations per real chat_id; at count 5, or whenever an old count is unknown/missing/null, this call automatically creates ONE new ChatGPT chat with context. Follow the NEW chat_id in chatgpt_task_status. A new start begins at count 0.',
-  '4. With two Chrome profiles connected, a new independent chatgpt_start without launcher/device_id is assigned by Relay to the less-loaded online, verified profile. An explicit launcher/device_id pins a new start. For a known existing conversation, continue/open/read/close automatically resolve its owning profile; an explicit different profile is rejected. chatgpt_list_devices shows both profiles and their online/update/slot status. Each profile has its own device token; both ChatGPT accounts use the same MCP connection.',
+  '4. With two Chrome profiles connected, every new non-book chatgpt_start and every persistent-goal window is pinned to Mayak (desktop), even when launcher/device_id requests Fregat. RKB book imports keep their shared, load-balanced queue across both profiles. For a known existing conversation, continue/open/read/close automatically resolve its owning profile; an explicit different profile is rejected. chatgpt_list_devices shows both profiles and their online/update/slot status. Each profile has its own device token; both ChatGPT accounts use the same MCP connection.',
   '5. Lost a chat_id: chatgpt_list_chats.',
   'Autonomous RKB books: chatgpt_start(book: {books:[{ingestion_id, title}], continuation_prompt}) keeps an ordered list; each book title is required and appears in every prompt/status. RKB import activity (not ChatGPT/model) determines book finalization/blocker. Completion of a ChatGPT turn can start another turn; after RKB finalized/done the next book starts in a new chat. A retired predecessor tab is closed after its replacement is delivered and the old turn is released; tabs still answering remain open. Two replacement chats without RKB operations produce one factual Slack alert.',
   '6. Optional: when a conversation is finished, chatgpt_close_chat(chat_ref = chat_id) closes its tab to save memory; the chat itself stays.',
   'Events: subscribe to chatgpt_launcher.job_update to be woken when a job finishes, is blocked/failed/needs review/expired, its tab is closed, or the agent goes silent. execution separates work from delivery: awaiting_confirmation, started, progress, page_completed (read-only observation, not model done), done, failed, unconfirmed (no confirmation).',
   'Coordination (optional reminder): chatgpt_coordination_set(goal, min_agents, idle_minutes) and subscribe to chatgpt_launcher.coordination_reminder; you are reminded while fewer agents than min_agents report started/progress for longer than idle_minutes. Pause only with a reason and a duration; close it explicitly when the whole work is done or cancelled.',
-  'Persistent goals: chatgpt_goal_set(goal_id, goal_prompt, interval_minutes, lanes) stores the caller-supplied goal as plain text and inserts it unchanged into each new window. Relay adds only lane identity and completion reporting; different goals can contain different prompt text. A new chat starts immediately for each lane and repeats at interval_minutes until that lane reports goal_done=true.',
+  'Persistent goals: chatgpt_goal_set(goal_id, goal_prompt, interval_minutes, lanes) stores the caller-supplied goal as plain text and inserts it unchanged into each new window. Relay adds only lane identity and completion reporting; different goals can contain different prompt text. Every lane runs on Mayak (desktop), regardless of launcher/device_id. A new chat starts immediately for each lane and repeats at interval_minutes until that lane reports goal_done=true.',
   'A job that sent nothing (blocked/expired/failed) is repeated with chatgpt_retry(job_id): exact same prompt, same chat.',
   'Rules: each result has next_step; follow it. Give every start/continue a unique request_id, reuse it for a lost response. Continuation count changes only once on confirmed delivery, not on queued/blocked attempts. Never continue/handoff an active or uncertain job (needs_review/unconfirmed): first reconcile it, never blind retry. Ordinary start/continue jobs do not close predecessor tabs; persistent goal lanes close only their own predecessor chats after a successor URL is confirmed. Jobs stuck queued: check chatgpt_device_status.',
 ].join('\n');
 const CHAT_REF = {type:'string',description:'Which conversation: the chat_id from chatgpt_task_status or chatgpt_list_chats (preferred), a full https://chatgpt.com/c/... URL, or the job_id that created the chat.'};
 const CHAT_URL = {type:'string',description:'Alternative to chat_ref: full https://chatgpt.com/c/... URL. Pass chat_ref or chat_url, not both.'};
 const COMMON = {
-  device_id: {type:'string',description:'Optional technical device ID (desktop or fregat). For a known conversation, omit it to use the registered owner profile.'},
-  launcher: {type:'string',description:'Choose/pin a Chrome profile by name: "Маяк" or "Фрегат". Omit for automatic routing of a new independent chatgpt_start, or to resolve the owner of a known existing conversation.'},
+  device_id: {type:'string',description:'Optional technical device ID. Existing-conversation operations use the registered owner; new non-book starts and persistent goals always use Mayak. Book-import routing is unchanged.'},
+  launcher: {type:'string',description:'Choose a Chrome profile for owner-scoped operations and diagnostics. New non-book starts and persistent goals always use Mayak; book-import routing is unchanged.'},
   request_id: {type:'string',description:'Your unique ID for this action, e.g. a UUID. Repeating a call with the same request_id returns the same job instead of acting twice: use it after a timeout or lost response.'},
 };
 const PROPS = {
@@ -41,7 +41,7 @@ const PROPS = {
 };
 const TOOL_LIST = [
   {
-    name:'chatgpt_start', description:'Start a NEW ChatGPT conversation and send the prompt. Without launcher/device_id, the Relay assigns this independent start to the less-loaded online, verified Chrome profile (queued + claimed browser jobs); an explicit launcher/device_id pins it. The resulting chat remains bound to that profile for all follow-up operations. Returns job_id at once; poll chatgpt_task_status until "sent", which gives chat_id for chatgpt_continue and chatgpt_read_reply. For a follow-up in an existing conversation use chatgpt_continue instead.',
+    name:'chatgpt_start', description:'Start a NEW ChatGPT conversation and send the prompt. New non-book starts always run on Mayak (desktop), regardless of launcher/device_id. RKB book imports keep their existing shared, balanced routing across Mayak and Fregat. The resulting chat remains bound to its actual profile for all follow-up operations. Returns job_id at once; poll chatgpt_task_status until "sent", which gives chat_id for chatgpt_continue and chatgpt_read_reply. For a follow-up in an existing conversation use chatgpt_continue instead.',
     inputSchema:{type:'object', properties:{...PROPS,book:{type:'object',
       description:'Durable ordered reading of 1-32 books; each title is required for readable prompts. RKB is authoritative for progress and completion.',
       properties:{books:{type:'array',minItems:1,maxItems:32,items:{type:'object',properties:{
@@ -100,7 +100,7 @@ const TOOL_LIST = [
     inputSchema:{type:'object',properties:{reason:{type:'string',maxLength:300}},additionalProperties:false},
   },
   {
-    name:'chatgpt_goal_set',description:'Register or update one durable goal using its plain-text goal_prompt. The supplied text is inserted unchanged into every window; the relay adds only lane identity and completion reporting. Independent goals can contain entirely different prompts. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes until that lane reports goal_done=true.',
+    name:'chatgpt_goal_set',description:'Register or update one durable goal using its plain-text goal_prompt. The supplied text is inserted unchanged into every window; the relay adds only lane identity and completion reporting. Independent goals can contain entirely different prompts. Every lane is pinned to Mayak (desktop), regardless of launcher/device_id. The relay starts one NEW chat immediately for each configured lane, then repeats each lane at interval_minutes until that lane reports goal_done=true.',
     inputSchema:{type:'object',properties:{goal_id:{type:'string',minLength:1,maxLength:40},goal_prompt:{type:'string',minLength:1,maxLength:28000,description:'Plain-text goal/task prompt. Inserted unchanged into every recurring window.'},
       interval_minutes:{type:'number',minimum:1,maximum:1440,description:'Default 30.'},enabled:{type:'boolean',description:'Default true; false pauses this goal.'},device_id:COMMON.device_id,launcher:COMMON.launcher,
       lanes:{type:'array',minItems:1,maxItems:20,items:{type:'object',properties:{id:{type:'string',minLength:1,maxLength:20},name:{type:'string',maxLength:120},
@@ -379,7 +379,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
               if (!value) throw new Error('Job not found');
             } else if(name==='chatgpt_list_chats') {
               value=queue.listChats(selectDevice(args),args.limit||20);
-            } else if (name==='chatgpt_start'&&args.launcher===undefined&&args.device_id===undefined&&args.book===undefined) {
+            } else if (name==='chatgpt_start'&&args.book===undefined) {
               value=await queue.enqueueAutoStart(args);
             } else if (name==='chatgpt_start'||name==='chatgpt_continue'||name==='chatgpt_open') {
               const deviceId=name==='chatgpt_start'?selectDevice(args):selectChatDevice(args);
@@ -409,8 +409,7 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
             } else if (name==='chatgpt_coordination_close') {
               value=await queue.coordinationClose(args.reason);
             } else if (name==='chatgpt_goal_set') {
-              const deviceId=selectDevice(args);
-              value=await queue.goalSet({...args,device_id:deviceId});
+              value=await queue.goalSet(args);
             } else if (name==='chatgpt_goal_status') {
               value=queue.goalStatus(args.goal_id);
             } else throw new Error('Unknown tool');

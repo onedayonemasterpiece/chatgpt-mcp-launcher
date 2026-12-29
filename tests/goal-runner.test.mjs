@@ -162,8 +162,9 @@ test('persistent goal starts stay on Mayak and outrank its ordinary queue withou
   });
   const goal=await queue.goalSet({
     goal_id:'rkb-comments',goal_prompt:GOAL_PROMPT,interval_minutes:12,
-    device_id:'desktop',lanes:[{id:'comments'}],
+    device_id:'fregat',lanes:[{id:'comments'}],
   });
+  assert.equal(goal.device_id,'desktop','persistent goals ignore a requested Fregat destination');
 
   // Model a legacy queued goal created during the shared-dispatch release.
   // The goal must remain pinned, while the independent book can go to Fregat.
@@ -192,8 +193,9 @@ test('persistent goal starts stay on Mayak and outrank its ordinary queue withou
   now+=12*60_000;
   const nextGoal=await resumed.goalSet({
     goal_id:'rkb-comments',goal_prompt:GOAL_PROMPT,interval_minutes:12,
-    device_id:'desktop',lanes:[{id:'comments'}],
+    device_id:'fregat',lanes:[{id:'comments'}],
   });
+  assert.equal(nextGoal.device_id,'desktop','recurring goal updates remain pinned to Mayak');
   assert.notEqual(nextGoal.lanes[0].last_job_id,goal.lanes[0].last_job_id);
   const second=await resumed.claim('desktop');
   assert.equal(second.id,nextGoal.lanes[0].last_job_id);

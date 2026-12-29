@@ -456,28 +456,15 @@ export class FileQueue {
     return promise;
   }
   async enqueue(args) { return this.#run(()=>this.#enqueue(args)); }
-  #chooseIndependentStartDevice() {
-    const candidates=Object.keys(this.devices).map(id=>({
-      id,
-      pending:this.#state.jobs.filter(job=>job.device_id===id&&['queued','claimed'].includes(job.status)).length,
-      status:this.deviceStatus(id),
-    })).filter(item=>item.status.online&&item.status.commands_enabled===true&&
-      item.status.heartbeat_current_session&&item.status.active_revision&&
-      item.status.installed_revision===item.status.active_revision&&item.status.runtime_integrity==='ok');
-    candidates.sort((a,b)=>a.pending-b.pending||
-      (a.id==='desktop'?-1:b.id==='desktop'?1:a.id.localeCompare(b.id)));
-    return candidates[0]?.id||(Object.hasOwn(this.devices,'desktop')?'desktop':Object.keys(this.devices)[0]);
-  }
   async enqueueAutoStart(args={}) {
     return this.#run(()=>{
       const requestId=args.request_id===undefined?null:requireString(args.request_id,'request_id',128);
-      // Preserve idempotency across automatic routing: a replay must return the
-      // original device's receipt rather than being sent to the other profile.
+      // A replay retains its original receipt; every new non-book start is pinned to Mayak.
       const existing=requestId&&(
         this.#state.jobs.find(job=>job.request_id===requestId)||
         this.#state.request_receipts.find(receipt=>receipt.request_id===requestId));
-      const deviceId=existing?.device_id||this.#chooseIndependentStartDevice();
-      return this.#enqueue({...args,action:'start',device_id:deviceId,[SHARED_DISPATCH]:true});
+      const deviceId=existing?.device_id||'desktop';
+      return this.#enqueue({...args,action:'start',device_id:deviceId});
     });
   }
   async #enqueue(args) {
@@ -1001,8 +988,8 @@ export class FileQueue {
       const goalPrompt=requireString(args.goal_prompt,'goal_prompt',28000);
       const interval=args.interval_minutes??30;
       if(typeof interval!=='number'||interval<1||interval>1440)throw Error('interval_minutes must be 1-1440');
-      const deviceId=args.device_id||'desktop';
-      if(!Object.hasOwn(this.devices,deviceId))throw Error('Unknown device_id');
+      const deviceId='desktop';
+      if(!Object.hasOwn(this.devices,deviceId))throw Error('Mayak device desktop is not configured');
       const enabled=args.enabled??true;
       if(typeof enabled!=='boolean')throw Error('enabled must be boolean');
       const specs=args.lanes??[{id:'main'}];
@@ -1049,6 +1036,7 @@ export class FileQueue {
     let changed=false;
     for(const goal of this.#state.goals) {
       if(!goal.enabled||goal.state!=='active')continue;
+      if(goal.device_id!=='desktop') {goal.device_id='desktop';changed=true;}
       for(const lane of goal.lanes) {
         if(lane.done_at)continue;
         const due=Date.parse(lane.next_launch_at||'');
@@ -1743,8 +1731,16 @@ export class FileQueue {
       ];
       for(const candidate of queued) {
         const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;
+        const mayakStart=candidate.action==='start'&&!candidate.book_task_id;
+        if(mayakStart&&candidate.device_id!=='desktop') {
+          if(deviceId==='desktop') {
+            candidate.device_id='desktop';
+            delete candidate.shared_dispatch;
+            changed=true;
+          } else continue;
+        }
         const shared=!goalStart&&candidate.shared_dispatch===true&&
-          (candidate.action==='start'||candidate.book_task_id&&candidate.action==='continue');
+          !!candidate.book_task_id&&['start','continue'].includes(candidate.action);
         if(candidate.device_id!==deviceId&&!shared)continue;
         if(candidate.book_task_id&&['start','continue'].includes(candidate.action)&&
           this.#bookPaused(candidate.book_task_id,now))continue;
