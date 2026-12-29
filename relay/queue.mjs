@@ -1852,15 +1852,18 @@ export class FileQueue {
       // extension workers ask Relay for work at the same time.
       if(this.#state.jobs.some(job=>job.device_id===deviceId&&job.status==='claimed'))return null;
       let job=null;
-      // A persistent goal is independent of the older book-start backlog.
-      // Put its due windows first; preserve FIFO order within each group.
+      // Keep safety stops first, then due goals and owner-facing work. Book turns
+      // use the remaining browser capacity; optional tab cleanup drains last.
       const queued=[
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
           candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id),
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-          candidate.action!=='book_stop'&&
+          !candidate.book_task_id&&candidate.action!=='close'&&
           !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id)),
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+          candidate.book_task_id&&['start','continue'].includes(candidate.action)),
+        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='close'),
       ];
       for(const candidate of queued) {
         const goalStart=candidate.action==='start'&&!!candidate.goal_id&&!!candidate.goal_lane_id;
