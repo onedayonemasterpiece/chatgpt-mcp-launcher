@@ -159,11 +159,11 @@ test('foreground user work and due goals dispatch before book turns and tab clea
       continuation_prompt:'Continue the book'}
   });
   const close=await queue.enqueue({action:'close',chat_url:'https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc',device_id:'desktop'});
+  const standalone=await queue.enqueue({action:'start',prompt:'Owner-requested standalone task',device_id:'desktop'});
   const goal=await queue.goalSet({
     goal_id:'queue-priority-goal',goal_prompt:'Run the due recurring goal.',
     interval_minutes:60,lanes:[{id:'main'}]
   });
-  const standalone=await queue.enqueue({action:'start',prompt:'Owner-requested standalone task',device_id:'desktop'});
 
   let claimed=await queue.claim('desktop');
   assert.equal(claimed.id,goal.lanes[0].last_job_id,'due goals share the foreground FIFO with standalone tasks');
