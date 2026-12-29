@@ -611,15 +611,15 @@ export class FileQueue {
           !(j.previous_chat_url&&j.status==='sent'&&!j.result_chat_url));
         if(removable>=0) {
           const [pruned]=this.#state.jobs.splice(removable,1);
-          if(pruned.request_id) {
-            const {prompt:discardPrompt,handoff_prefix:discardPrefix,model_summary:discardSummary,
-              model_progress:discardProgress,...receiptJob}=pruned;
-            this.#state.request_receipts.push({
-              device_id:pruned.device_id,request_id:pruned.request_id,
-              action:pruned.action,chat_url:pruned.chat_url,prompt_digest:promptDigest(pruned.prompt),
-              job:{...receiptJob,archived:true}
-            });
-          }
+          const {prompt:discardPrompt,handoff_prefix:discardPrefix,model_summary:discardSummary,
+            model_progress:discardProgress,...receiptJob}=pruned;
+          // Keep the compact operational receipt even when the caller supplied
+          // no idempotency key; the fleet activity timeline also reads this history.
+          this.#state.request_receipts.push({
+            device_id:pruned.device_id,request_id:pruned.request_id||null,
+            action:pruned.action,chat_url:pruned.chat_url,prompt_digest:promptDigest(pruned.prompt),
+            job:{...receiptJob,archived:true}
+          });
         }
       }
       const sharedDispatch=args[SHARED_DISPATCH]===true||(internalBook&&action==='start');
@@ -1726,9 +1726,14 @@ export class FileQueue {
     ].map(value=>Date.parse(value||'')).filter(Number.isFinite);
     const relevant=all.filter(job=>timestamps(job).some(at=>at>=from)||
       ['queued','claimed'].includes(job.status));
-    const categoryOf=job=>['start','continue'].includes(job.action)
-      ?job.book_task_id?'book_import':job.goal_id?'persistent_goal':'independent_task'
-      :'internal_ops';
+    const categoryOf=job=>{
+      if(['start','continue'].includes(job.action))
+        return job.book_task_id?'book_import':job.goal_id?'persistent_goal':'independent_task';
+      if(job.action==='close'&&(job.book_task_id||job.goal_id))return 'housekeeping';
+      if(job.action==='close'&&/^(book|goal)-close-/.test(job.request_id||''))return 'housekeeping';
+      if(['open','read','reconcile','refresh_tools','close'].includes(job.action))return 'independent_task';
+      return 'internal_ops';
+    };
     const timingOf=job=>{
       const at=value=>{const parsed=Date.parse(value||'');return Number.isFinite(parsed)?parsed:null;};
       const created=at(job.created_at),claimed=at(job.claimed_at),reported=at(job.reported_at);
@@ -1792,9 +1797,16 @@ export class FileQueue {
     });
     const devices=Object.keys(this.devices).map(deviceId=>{
       const status=this.deviceStatus(deviceId);
-      const queued=this.#state.jobs.filter(job=>job.device_id===deviceId&&job.status==='queued')
+      const queued=this.#state.jobs.filter(job=>job.device_id===deviceId&&job.status==='queued'&&job.shared_dispatch!==true)
         .sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0));
       const claimed=this.#state.jobs.find(job=>job.device_id===deviceId&&job.status==='claimed');
+      const latestReport=all.filter(job=>job.device_id===deviceId&&job.reported_at)
+        .sort((a,b)=>Date.parse(b.reported_at)-Date.parse(a.reported_at))[0]?.reported_at||null;
+      const activeBookCount=this.activeBooks().filter(book=>book.device_id===deviceId).length;
+      const sharedBookQueue=this.#state.jobs.filter(job=>job.status==='queued'&&
+        job.shared_dispatch===true&&job.book_task_id&&['start','continue'].includes(job.action)).length;
+      const sharedBookEligible=(this.deviceSettings[deviceId]?.book_slots||0)>activeBookCount?sharedBookQueue:0;
+      const idleNow=status.online&&!claimed&&queued.length===0&&sharedBookEligible===0;
       const queuedByCategory={};
       for(const job of queued) {
         const category=categoryOf(job);
@@ -1807,6 +1819,9 @@ export class FileQueue {
         runtime_integrity:status.runtime_integrity,book_slots:status.book_slots,
         current_job:claimed?{job_id:claimed.id,action:claimed.action,category:categoryOf(claimed),
           claimed_at:claimed.claimed_at,running_ms:timingOf(claimed).browser_action_ms}:null,
+        idle_now:idleNow,last_job_reported_at:latestReport,
+        idle_duration_ms:idleNow&&latestReport?Math.max(0,now-Date.parse(latestReport)):null,
+        shared_book_queue_eligible:sharedBookEligible,
         queued:{count:queued.length,by_category:queuedByCategory,
           oldest_job_id:queued[0]?.id||null,oldest_age_ms:queued[0]?Math.max(0,now-Date.parse(queued[0].created_at)):null}
       };
@@ -1834,11 +1849,15 @@ export class FileQueue {
         by_device:grouped(job=>job.device_id||'unknown')},
       queue:{counts:this.counts(),oldest_queued_job_id:this.#state.jobs
         .filter(job=>job.status==='queued').sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0))[0]?.id||null,
+        shared_book_queue:this.#state.jobs.filter(job=>job.status==='queued'&&job.shared_dispatch===true&&
+          job.book_task_id&&['start','continue'].includes(job.action)).length,
         book_power:this.bookPower(),outbox_pending:this.#state.outbox.filter(item=>item.state==='pending').length},
       devices,books:currentBooks,goals,
       retention:{current_jobs:this.#state.jobs.length,archived_receipts:this.#state.request_receipts.length,
-        oldest_available_at:ordered[0]?.created_at||null,total_in_window:relevant.length,
-        returned:timeline.length,truncated:relevant.length>limit},
+        oldest_in_window_at:ordered[0]?.created_at||null,
+        oldest_retained_at:all.slice().sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0))[0]?.created_at||null,
+        total_in_window:relevant.length,returned:timeline.length,truncated:relevant.length>limit,
+        history_note:'Jobs pruned by older releases without request_id were not archived and cannot be reconstructed; this release archives every pruned job.'},
       timeline
     };
   }
@@ -1854,13 +1873,12 @@ export class FileQueue {
       let job=null;
       // Keep safety stops first, then due goals and owner-facing work. Book turns
       // use the remaining browser capacity; optional tab cleanup drains last.
+      const foreground=this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
+        !candidate.book_task_id&&candidate.action!=='close');
+      foreground.sort((a,b)=>Date.parse(a.created_at||0)-Date.parse(b.created_at||0));
       const queued=[
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='book_stop'),
-        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-          candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id),
-        ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
-          !candidate.book_task_id&&candidate.action!=='close'&&
-          !(candidate.action==='start'&&candidate.goal_id&&candidate.goal_lane_id)),
+        ...foreground,
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&
           candidate.book_task_id&&['start','continue'].includes(candidate.action)),
         ...this.#state.jobs.filter(candidate=>candidate.status==='queued'&&candidate.action==='close'),
