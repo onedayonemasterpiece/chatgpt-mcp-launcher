@@ -520,7 +520,7 @@ test('an ignored Enter is followed by exactly one click once the Send button is 
 for(const late of [false,true]) test(`expired send cannot click after a delayed browser action (after insert=${late})`,async()=>{
  const f=fixture({expireAfterInsert:late});
  const result=await f.run({action:'start',prompt:'do not send expired work',effort:'auto',claimed_at:late?'1970-01-01T00:00:00.000Z':'1969-12-31T23:00:00.000Z'});
- assert.equal(result.status,'needs_review');
+ assert.equal(result.status,'blocked');
  assert.match(result.message,/expired/i);
  assert.equal(f.state.clicks,0);
  assert.equal(f.state.enters,0);

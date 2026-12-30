@@ -1144,6 +1144,23 @@ chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
       if(!config) throw new Error('First configure the relay');
       return await sendHeartbeat(config); // Read-only, never claims queued work.
     }
+    if(message.type==='GET_SCHEDULED_TASKS') {
+      const saved=await api.get(LOCAL_TASK_QUEUE_KEY);
+      const queue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+      const now=Date.now();
+      const tasks=queue.map(job=>({job,at:jobScheduleAt(job)}))
+        .filter(item=>item.at!==null&&item.at>now)
+        .sort((a,b)=>a.at-b.at)
+        .slice(0,6)
+        .map(({job,at})=>{
+          const goal=typeof job.goal_id==='string'&&job.goal_id.trim() ?
+            'Цель: '+job.goal_id.trim()+(typeof job.goal_lane_id==='string'&&job.goal_lane_id.trim()?' · '+job.goal_lane_id.trim():'') : '';
+          const title=typeof job.title==='string'&&job.title.trim()?job.title.trim():
+            typeof job.prompt==='string'?job.prompt.trim().split(/\r?\n|\\n/,1)[0].trim():'';
+          return {scheduled_at:new Date(at).toISOString(),label:(goal||title||'Задача').slice(0,100)};
+        });
+      return {tasks};
+    }
     if(message.type==='GET_TELEMETRY_EXPORT') return await readTelemetryExport();
     if(message.type==='GET_UPDATE_STATUS') {
       // A tiny local file only, no GitHub network call or repeated file hashes.
