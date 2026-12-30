@@ -147,10 +147,12 @@ test('scheduled local batches use the scheduled time and Relay three-day retenti
 test('legacy non-batch delivery keeps its 15-minute claim lifetime and pre-submit expiry is unambiguously blocked',()=>{
   const now=Date.parse('2026-12-30T00:00:00.000Z');
   assert.equal(browserClaimExpired({local_batch:false,claimed_at:'2026-12-29T23:44:59.999Z'},now),true);
-  assert.deepEqual(browserClaimExpiredResult(),{
-    status:'blocked',reason:'claim_expired_before_submit',
-    message:'Browser delivery claim expired before submission; nothing was sent',
-  });
+  const expired=browserClaimExpiredResult();
+  assert.equal(expired.status,'blocked');
+  assert.equal(expired.reason,'claim_expired_before_submit');
+  assert.equal(expired.message,'Browser delivery claim expired before submission; nothing was sent');
+  assert.equal(browserClaimExpired({},now),false,
+    'legacy jobs without timestamps retain the previous non-expired behavior');
 });
 
 for(const action of ['read','reconcile','start','continue']) for(const hangAt of [1,2]) {
