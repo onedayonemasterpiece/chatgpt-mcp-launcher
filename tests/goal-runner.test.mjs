@@ -314,3 +314,43 @@ test('future goal windows are preloaded only by batch claims and never delivered
     'the next batch sync carries cancellation for a future goal window already copied to Chrome');
   assert.equal(sync.jobs.length,0);
 });
+
+test('scheduled claim status distinguishes Relay queue, local preload, and their different expiry windows',async t=>{
+  const f=await fixture(t);
+  const goal=await f.queue.goalSet({
+    goal_id:'scheduled-batch-guidance',goal_prompt:GOAL_PROMPT,interval_minutes:15,lanes:[{id:'main'}]
+  });
+  const first=await f.queue.claim('desktop');
+  assert.equal(first.id,goal.lanes[0].last_job_id);
+  assert.match(f.queue.status(first.id).next_step,/15 minutes/,
+    'ordinary non-batch claims retain the 15-minute window');
+  await f.queue.report('desktop',{job_id:first.id,status:'sent',chat_url:CHAT_ONE});
+  await f.queue.tick();
+
+  const saved=JSON.parse(await readFile(f.file,'utf8'));
+  const scheduled=saved.jobs.find(job=>job.goal_id==='scheduled-batch-guidance'&&job.status==='queued');
+  assert.ok(scheduled?.scheduled_at);
+  assert.ok(Date.parse(scheduled.scheduled_at)>f.now());
+  const queuedGuidance=f.queue.status(scheduled.id).next_step;
+  assert.match(queuedGuidance,/still queued in Relay/);
+  assert.ok(queuedGuidance.includes(new Date(Date.parse(scheduled.scheduled_at)).toISOString()));
+
+  const batch=await f.queue.claim('desktop',{withDecision:true,batchSize:8,batchMode:true});
+  assert.ok(batch.jobs.some(job=>job.id===scheduled.id));
+  const preloaded=f.queue.status(scheduled.id);
+  assert.equal(preloaded.local_batch,true);
+  assert.match(preloaded.next_step,/3 days/);
+  assert.doesNotMatch(preloaded.next_step,/15 minutes/);
+  assert.ok(preloaded.next_step.includes(new Date(Date.parse(scheduled.scheduled_at)).toISOString()));
+
+  const activity=f.queue.activityLog({window_minutes:60,limit:100});
+  const timelineEntry=activity.timeline.find(item=>item.job_id===scheduled.id);
+  assert.equal(timelineEntry.local_batch,true);
+  assert.equal(timelineEntry.scheduled_at,scheduled.scheduled_at);
+
+  f.advance(Date.parse(scheduled.scheduled_at)-f.now()+3*24*60*60_000+1);
+  const expired=f.queue.status(scheduled.id);
+  assert.equal(expired.status,'needs_review');
+  assert.match(expired.message,/3-day local batch retention window/);
+  assert.doesNotMatch(expired.message,/15 minutes/);
+});
