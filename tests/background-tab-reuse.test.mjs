@@ -7,6 +7,12 @@ import {join} from 'node:path';
 import {FileQueue} from '../relay/queue.mjs';
 
 const source=await readFile(new URL('../extension/background.js',import.meta.url),'utf8');
+const pageDriverSource=await readFile(new URL('../extension/page-driver.js',import.meta.url),'utf8');
+const claimExpiredSource=pageDriverSource.match(/  function browserClaimExpired\(job,now=Date\.now\(\)\) \{[\s\S]*?\n  \}/)?.[0];
+const claimExpiredResultSource=pageDriverSource.match(/  function browserClaimExpiredResult\(\) \{[\s\S]*?\n  \}/)?.[0];
+assert.ok(claimExpiredSource&&claimExpiredResultSource,'page driver exposes the single source-of-truth claim expiry helpers');
+const browserClaimExpired=runInNewContext('('+claimExpiredSource.trim()+')');
+const browserClaimExpiredResult=runInNewContext('('+claimExpiredResultSource.trim()+')');
 const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
@@ -125,6 +131,27 @@ function fixture(openTabs=[],opts={}) {
     calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.([]),
     fireDeadline:()=>{assert.equal(deadlines.size,1);[...deadlines.values()][0]();}};
 }
+
+test('scheduled local batches use the scheduled time and Relay three-day retention, not the preload claim time',()=>{
+  const now=Date.parse('2026-12-30T00:00:00.000Z');
+  const job={local_batch:true,claimed_at:'2026-12-29T20:00:00.000Z',
+    scheduled_at:'2026-12-29T23:59:00.000Z'};
+  assert.equal(browserClaimExpired(job,now),false,
+    'a batch preloaded four hours earlier is still valid one minute after its scheduled time');
+  assert.equal(browserClaimExpired({...job,scheduled_at:'2026-12-26T23:59:00.000Z'},now),true,
+    'a local batch beyond the three-day retention expires');
+  assert.equal(browserClaimExpired({local_batch:true,claimed_at:'2026-12-29T23:44:00.000Z'},now),false,
+    'an immediate local batch also follows the durable three-day window');
+});
+
+test('legacy non-batch delivery keeps its 15-minute claim lifetime and pre-submit expiry is unambiguously blocked',()=>{
+  const now=Date.parse('2026-12-30T00:00:00.000Z');
+  assert.equal(browserClaimExpired({local_batch:false,claimed_at:'2026-12-29T23:44:59.999Z'},now),true);
+  assert.deepEqual(browserClaimExpiredResult(),{
+    status:'blocked',reason:'claim_expired_before_submit',
+    message:'Browser delivery claim expired before submission; nothing was sent',
+  });
+});
 
 for(const action of ['read','reconcile','start','continue']) for(const hangAt of [1,2]) {
   test(`${action} Chrome call ${hangAt} keeps heartbeat live while busy and releases poll on timeout`,async()=>{
