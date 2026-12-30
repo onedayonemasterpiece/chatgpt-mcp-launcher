@@ -969,23 +969,79 @@ async function runLocalTaskQueue(pollId,version=null,config=null) {
 async function closeIdleChatTabs() {
   if(housekeepingRunning||polling)return;
   housekeepingRunning=true;
+  const started=Date.now();
+  let candidates=[];
+  const yieldToBrowser=()=>{
+    void recordTelemetry('housekeeping_pass',{count:candidates.length,duration_ms:Date.now()-started,
+      outcome:'yielded',reason:'browser_busy'});
+  };
+  const skip=(tab,reason,error)=>{
+    void recordTelemetry('housekeeping_candidate_skip',{tab_id:tab.id,reason,
+      error_name:error?.name||undefined});
+  };
   try {
     const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
-    if(polling)return;
+    if(polling){yieldToBrowser();return;}
     const cutoff=Date.now()-HOUSEKEEPING_AGE_MS;
-    const candidate=tabs.filter(tab=>Number.isInteger(tab.id)&&!tab.active&&
+    candidates=tabs.filter(tab=>Number.isInteger(tab.id)&&!tab.active&&
       Number.isFinite(tab.lastAccessed)&&tab.lastAccessed<=cutoff&&validChatUrl(tab.url))
-      .sort((a,b)=>a.lastAccessed-b.lastAccessed)[0];
-    if(!candidate)return;
-    const job={id:globalThis.crypto?.randomUUID?.()||String(Date.now()),action:'probe',local_housekeeping:true};
-    const observed=(await runDriver(driverScript(),candidate,{...job,action:'probe'},{timeoutMs:5000}))?.result;
-    if(polling||!observed||observed.draft!==false||observed.answering!==false)return;
-    const current=await chrome.tabs.get(candidate.id);
-    if(polling||current.active||!Number.isFinite(current.lastAccessed)||
-      current.lastAccessed>Date.now()-HOUSEKEEPING_AGE_MS)return;
-    await chrome.tabs.remove(candidate.id);
-  } catch { /* Local memory cleanup is best effort; never report or block dispatch. */ }
-  finally {housekeepingRunning=false;}
+      .sort((a,b)=>a.lastAccessed-b.lastAccessed);
+    if(!candidates.length) {
+      void recordTelemetry('housekeeping_pass',{count:0,duration_ms:Date.now()-started,outcome:'no_candidates'});
+      return;
+    }
+    void recordTelemetry('housekeeping_pass',{count:candidates.length,outcome:'started'});
+    for(const candidate of candidates) {
+      if(polling){yieldToBrowser();return;}
+      const job={id:globalThis.crypto?.randomUUID?.()||String(Date.now()),action:'probe',local_housekeeping:true};
+      let observed;
+      try {
+        observed=(await runDriver(driverScript(),candidate,{...job,action:'probe'},{timeoutMs:5000}))?.result;
+      } catch(error) {
+        skip(candidate,'probe_error',error);
+        continue;
+      }
+      if(polling){yieldToBrowser();return;}
+      if(!observed) {
+        skip(candidate,'probe_unavailable');
+        continue;
+      }
+      if(observed.draft!==false) {
+        skip(candidate,observed.draft===true?'draft_present':'probe_incomplete');
+        continue;
+      }
+      if(observed.answering!==false) {
+        skip(candidate,observed.answering===true?'assistant_answering':'probe_incomplete');
+        continue;
+      }
+      let current;
+      try {
+        current=await chrome.tabs.get(candidate.id);
+      } catch(error) {
+        skip(candidate,'candidate_missing',error);
+        continue;
+      }
+      if(polling){yieldToBrowser();return;}
+      if(!current||current.active||!Number.isFinite(current.lastAccessed)||
+        current.lastAccessed>Date.now()-HOUSEKEEPING_AGE_MS||
+        !sameConversationUrl(current.url,candidate.url)) {
+        skip(candidate,'candidate_changed');
+        continue;
+      }
+      try {
+        await chrome.tabs.remove(candidate.id);
+        void recordTelemetry('housekeeping_closed',{tab_id:candidate.id,duration_ms:Date.now()-started,
+          outcome:'removed'});
+        return;
+      } catch(error) {
+        skip(candidate,'remove_error',error);
+      }
+    }
+    void recordTelemetry('housekeeping_pass',{count:candidates.length,duration_ms:Date.now()-started,
+      outcome:'no_safe_candidate'});
+  } catch(error) {
+    void recordTelemetry('housekeeping_error',{duration_ms:Date.now()-started,error_name:error?.name||'Error'});
+  } finally {housekeepingRunning=false;}
 }
 async function poll() {
   const pollId=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
