@@ -112,12 +112,23 @@ const bookPrompt=(task,index)=>{
 };
 
 // One plain instruction per state, so a calling agent always knows what to do next.
-function nextStep(job) {
+function nextStep(job, now=Date.now()) {
+  const scheduledAt=Date.parse(job.scheduled_at||'');
+  const scheduledTime=Number.isFinite(scheduledAt)?new Date(scheduledAt).toISOString():null;
+  const futureScheduled=scheduledTime!==null&&scheduledAt>now;
   switch(job.status) {
-    case 'queued': case 'claimed':
-      return 'In progress in the owner\'s Chrome. Call chatgpt_task_status again in about 20 seconds. Do not repeat the request. '+
-        'If Chrome does not finish within 15 minutes, the job gets a final status automatically.';
+    case 'queued':
+      if(futureScheduled) return `Scheduled for ${scheduledTime}. The task is still queued in Relay and has not been claimed by Chrome; it becomes eligible at that time. Do not create a duplicate task.`;
+      return 'Queued in Relay; call chatgpt_task_status again in about 20 seconds. If Chrome does not claim it within 15 minutes, it expires before submission. Do not create a duplicate while it is queued.';
+    case 'claimed':
+      if(job.local_batch===true) {
+        if(futureScheduled) return `Preloaded into Chrome's durable local queue for ${scheduledTime}. It will not execute before then. This claim means the task is stored locally, not delivered. The local copy remains valid for up to 3 days from the later of claim and schedule. Do not retry or create a duplicate.`;
+        return "Preloaded into Chrome's durable local queue. It may wait behind the currently running browser action; this is not a delivery confirmation. The local copy remains valid for up to 3 days from the later of claim and schedule. Do not retry or create a duplicate.";
+      }
+      return 'Claimed by Chrome, but delivery is not yet confirmed. If Chrome does not report back within 15 minutes, a start/continue job moves to needs_review because it may have been sent; other actions fail. Reconcile before any retry.';
     case 'expired':
+      if(job.goal_window_cancelled) return 'This scheduled goal window was cancelled because the goal lane was completed before its scheduled time. No execution was needed.';
+      if(job.local_batch===true) return 'The Chrome local-batch retention window of 3 days expired. For start/continue, reconcile the original job before retrying; for queued work that never ran, check the device/local logs before creating a replacement.';
       return 'Chrome did not pick this job up within 15 minutes, so nothing was sent. Check chatgpt_device_status, then repeat the call with a new request_id.';
     case 'sent':
       if(job.delivery_action==='start'&&!job.result_chat_url)
@@ -808,7 +819,7 @@ export class FileQueue {
       chat_url:actual,chat_id:chatIdFromUrl(actual),
       ...(book?{book_task:this.#bookPublic(book)}:{}),
       continuation_count:continuationCount(chat?.continuation_count),
-      execution:this.#execution(job),next_step:nextStep(job)};
+      execution:this.#execution(job),next_step:nextStep(job,this.now())};
   }
   // What is known about the work itself, separate from delivery of the prompt.
   // Page-observed completion is distinct from ChatGPT's own model report.
@@ -1677,14 +1688,16 @@ export class FileQueue {
         Number.isFinite(scheduled)?scheduled:0);
       if(!(now-since>(job.local_batch?LOCAL_BATCH_STALE_MS:STALE_MS)))continue;
       const at=new Date(now).toISOString();
+      const timeoutWindow=job.local_batch===true?'3-day local batch retention window':'15-minute claim window';
       if(job.status==='queued') {
         Object.assign(job,{status:'expired',reported_at:at,
-          message:'Chrome did not pick this job up within 15 minutes; nothing was sent'});
+          message:`Chrome did not pick this job up before its ${timeoutWindow} elapsed; nothing was sent`});
       } else {
         const sends=job.action==='start'||job.action==='continue';
         Object.assign(job,{status:sends?'needs_review':'failed',timed_out:true,reported_at:at,
-          message:sends ? 'Chrome did not report back within 15 minutes; the prompt may or may not have been sent' :
-            'Chrome did not report back within 15 minutes; nothing was sent, repeating is safe'});
+          message:sends
+            ? `Chrome did not report back before its ${timeoutWindow} elapsed; the prompt may or may not have been sent`
+            : `Chrome did not report back before its ${timeoutWindow} elapsed; nothing was sent, repeating is safe`});
       }
       this.#notifyJob(job,'timeout');
       changed=true;
@@ -1764,6 +1777,7 @@ export class FileQueue {
       return {
         job_id:job.id,category:categoryOf(job),action:job.action,device_id:job.device_id,
         device_name:this.deviceSettings[job.device_id]?.name||job.device_id,
+        scheduled_at:job.scheduled_at||null,local_batch:job.local_batch===true,
         status:job.status,model_status:job.model_status||null,
         execution:this.#execution(job,now),
         related_id:job.book_task_id||job.goal_id||job.reconcile_of||null,
