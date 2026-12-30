@@ -119,7 +119,7 @@ function nextStep(job, now=Date.now()) {
   switch(job.status) {
     case 'queued':
       if(futureScheduled) return `Scheduled for ${scheduledTime}. The task is still queued in Relay and has not been claimed by Chrome; it becomes eligible at that time. Do not create a duplicate task.`;
-      return 'Queued in Relay; Chrome has not claimed it yet. If it is not claimed within 15 minutes, it expires before submission. Do not create a duplicate while it is queued.';
+      return 'Queued in Relay; call chatgpt_task_status again in about 20 seconds. If Chrome does not claim it within 15 minutes, it expires before submission. Do not create a duplicate while it is queued.';
     case 'claimed':
       if(job.local_batch===true) {
         if(futureScheduled) return `Preloaded into Chrome's durable local queue for ${scheduledTime}. It will not execute before then. This claim means the task is stored locally, not delivered. The local copy remains valid for up to 3 days from the later of claim and schedule. Do not retry or create a duplicate.`;
@@ -129,6 +129,7 @@ function nextStep(job, now=Date.now()) {
     case 'expired':
       if(job.goal_window_cancelled) return 'This scheduled goal window was cancelled because the goal lane was completed before its scheduled time. No execution was needed.';
       if(job.local_batch===true) return 'The Chrome local-batch retention window of 3 days expired. For start/continue, reconcile the original job before retrying; for queued work that never ran, check the device/local logs before creating a replacement.';
+      return 'Chrome did not pick this job up within 15 minutes, so nothing was sent. Check chatgpt_device_status, then repeat the call with a new request_id.';
     case 'sent':
       if(job.delivery_action==='start'&&!job.result_chat_url)
         return 'A NEW chat was requested and delivery was confirmed, but its real chat_id is not yet known. '+
