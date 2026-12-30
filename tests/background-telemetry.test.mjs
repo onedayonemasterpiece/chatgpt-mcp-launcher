@@ -26,13 +26,15 @@ const localTelemetry=state=>Object.keys(state)
   .filter(key=>key.startsWith('launcherTelemetryEvent:'))
   .sort().map(key=>state[key]);
 
-function workerHarness({failHeartbeat=0,holdFirstHeartbeat=false}={}) {
+function workerHarness({failHeartbeat=0,holdFirstHeartbeat=false,initialTabs=[],probes={}}={}) {
   const state={
     config:{url:'https://relay.example',token:'test-device-token-0123456789012345',deviceId:'desktop',enabled:false},
   };
   const telemetryBatches=[];
   const alarms=[];
   const messages=[];
+  const removedTabs=[];
+  const tabEvents={addListener:()=>{}};
   let heartbeatFailures=failHeartbeat;
   let heartbeatCount=0;
   let notifyHeartbeatStarted;
@@ -42,6 +44,22 @@ function workerHarness({failHeartbeat=0,holdFirstHeartbeat=false}={}) {
   const digestBytes=Uint8Array.from(Buffer.from(HASH,'hex')).buffer;
 
   const chrome={
+    tabs:{
+      query:async()=>initialTabs.map(tab=>({...tab})),
+      get:async id=>{
+        const tab=initialTabs.find(item=>item.id===id);
+        if(!tab)throw new Error('Tab no longer exists');
+        return {...tab};
+      },
+      remove:async id=>{
+        removedTabs.push(id);
+        const index=initialTabs.findIndex(item=>item.id===id);
+        if(index>=0)initialTabs.splice(index,1);
+      },
+      onCreated:tabEvents,onUpdated:tabEvents,onRemoved:tabEvents,onActivated:tabEvents,
+    },
+    scripting:{executeScript:async details=>details.func?
+      [{result:probes[details.target.tabId]??null}]:[]},
     storage:{local:{
       async get(keys) {
         if(typeof keys==='string')return {[keys]:state[keys]};
@@ -101,7 +119,7 @@ function workerHarness({failHeartbeat=0,holdFirstHeartbeat=false}={}) {
   };
   runInNewContext(source,sandbox,{timeout:3000,filename:'background.js'});
   return {
-    sandbox,state,telemetryBatches,alarms,messages,
+    sandbox,state,telemetryBatches,alarms,messages,removedTabs,
     firstHeartbeatStarted,releaseFirstHeartbeat,
     get heartbeatCount(){return heartbeatCount;},
     get heartbeatFailures(){return heartbeatFailures;},
@@ -150,6 +168,37 @@ test('a pending status heartbeat never holds the poll lock or starts overlapping
   assert.ok(sent.some(event=>event.event==='poll_end'));
   assert.equal(sent.some(event=>event.event==='poll_skipped_busy'),false,
     'heartbeat latency does not masquerade as an active browser job');
+});
+
+test('idle housekeeping skips unsafe old chats and closes the next safe candidate',async()=>{
+  const now=Date.now();
+  const chatTab=(id,ageHours)=>({
+    id,url:`https://chatgpt.com/c/00000000-0000-4000-8000-${String(id).padStart(12,'0')}`,
+    active:false,lastAccessed:now-ageHours*60*60*1000,status:'complete',
+  });
+  const h=workerHarness({
+    initialTabs:[chatTab(11,30),chatTab(12,29),chatTab(13,28)],
+    probes:{
+      11:{draft:true,answering:false},
+      12:{draft:false,answering:true},
+      13:{draft:false,answering:false},
+    },
+  });
+  const result=await h.sandbox.poll();
+  assert.equal(result.commands_disabled,true);
+  await waitFor(()=>h.removedTabs.length===1);
+  assert.deepEqual(h.removedTabs,[13],'the first two unsafe tabs remain open; the third safe tab is closed');
+
+  await waitFor(()=>localTelemetry(h.state).some(event=>event.event==='housekeeping_closed'));
+  const events=localTelemetry(h.state);
+  const skips=events.filter(event=>event.event==='housekeeping_candidate_skip');
+  assert.deepEqual(skips.map(event=>[event.tab_id,event.reason]),[
+    [11,'draft_present'],[12,'assistant_answering'],
+  ]);
+  const closed=events.find(event=>event.event==='housekeeping_closed');
+  assert.equal(closed.tab_id,13);
+  assert.equal(closed.outcome,'removed');
+  assert.ok(closed.duration_ms>=0);
 });
 
 test('TRACE_STAGE records categorical page-driver outcomes without accepting private content',async()=>{
