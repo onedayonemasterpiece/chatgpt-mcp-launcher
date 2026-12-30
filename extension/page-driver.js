@@ -500,7 +500,7 @@
     // Relay and Chrome retain preloaded local batches for 3 days. Their claim
     // starts when the scheduled task becomes due, not when it was preloaded.
     const lifetime=job?.local_batch===true ? 3*24*60*60_000 : 15*60_000;
-    return !since || now-since>lifetime;
+    return since>0 && now-since>lifetime;
   }
   function browserClaimExpiredResult() {
     return {status:'blocked',reason:'claim_expired_before_submit',
