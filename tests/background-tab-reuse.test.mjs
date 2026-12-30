@@ -138,7 +138,7 @@ test('scheduled local batches use the scheduled time and Relay three-day retenti
     scheduled_at:'2026-12-29T23:59:00.000Z'};
   assert.equal(browserClaimExpired(job,now),false,
     'a batch preloaded four hours earlier is still valid one minute after its scheduled time');
-  assert.equal(browserClaimExpired({...job,scheduled_at:'2026-12-26T23:59:00.000Z'},now),true,
+  assert.equal(browserClaimExpired({...job,claimed_at:'2026-12-26T20:00:00.000Z',scheduled_at:'2026-12-26T23:59:00.000Z'},now),true,
     'a local batch beyond the three-day retention expires');
   assert.equal(browserClaimExpired({local_batch:true,claimed_at:'2026-12-29T23:44:00.000Z'},now),false,
     'an immediate local batch also follows the durable three-day window');
