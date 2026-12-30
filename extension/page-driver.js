@@ -495,12 +495,12 @@
   function browserClaimExpired(job,now=Date.now()) {
     const claimedAt=Date.parse(job?.claimed_at||'');
     const scheduledAt=Date.parse(job?.scheduled_at||'');
-    const since=Math.max(Number.isFinite(claimedAt)?claimedAt:0,
-      Number.isFinite(scheduledAt)?scheduledAt:0);
+    const since=Math.max(Number.isFinite(claimedAt)?claimedAt:Number.NEGATIVE_INFINITY,
+      Number.isFinite(scheduledAt)?scheduledAt:Number.NEGATIVE_INFINITY);
     // Relay and Chrome retain preloaded local batches for 3 days. Their claim
     // starts when the scheduled task becomes due, not when it was preloaded.
     const lifetime=job?.local_batch===true ? 3*24*60*60_000 : 15*60_000;
-    return since>0 && now-since>lifetime;
+    return Number.isFinite(since) && now-since>lifetime;
   }
   function browserClaimExpiredResult() {
     return {status:'blocked',reason:'claim_expired_before_submit',
