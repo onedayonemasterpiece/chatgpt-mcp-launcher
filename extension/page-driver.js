@@ -492,6 +492,20 @@
     return !document.querySelectorAll('[data-message-author-role="user"],[data-message-author-role="assistant"]').length &&
       /Не удалось загрузить (?:этот разговор|историю)|Unable to load conversation|Failed to load conversation/i.test(document.body?.innerText||'');
   }
+  function browserClaimExpired(job,now=Date.now()) {
+    const claimedAt=Date.parse(job?.claimed_at||'');
+    const scheduledAt=Date.parse(job?.scheduled_at||'');
+    const since=Math.max(Number.isFinite(claimedAt)?claimedAt:0,
+      Number.isFinite(scheduledAt)?scheduledAt:0);
+    // Relay and Chrome retain preloaded local batches for 3 days. Their claim
+    // starts when the scheduled task becomes due, not when it was preloaded.
+    const lifetime=job?.local_batch===true ? 3*24*60*60_000 : 15*60_000;
+    return !since || now-since>=lifetime;
+  }
+  function browserClaimExpiredResult() {
+    return {status:'blocked',reason:'claim_expired_before_submit',
+      message:'Browser delivery claim expired before submission; nothing was sent'};
+  }
   async function runSteps(job) {
     if (!job || !['start','continue'].includes(job.action) || !job.prompt || job.prompt.length > 35000) {
       return {status:'failed',message:'Invalid job'};
@@ -499,8 +513,8 @@
     if (job.action === 'continue' && !isConversationUrl(window.location.href)) {
       return {status:'blocked',message:'Not on a ChatGPT conversation URL'};
     }
-    const expired=()=>Date.now()-Date.parse(job.claimed_at)>=900000;
-    const expiryResult=()=>({status:'needs_review',message:'Browser delivery claim expired; no further submission permitted'});
+    const expired=()=>browserClaimExpired(job);
+    const expiryResult=browserClaimExpiredResult;
     if(expired())return expiryResult();
     if(job.action==='continue'&&conversationUnavailable())
       return {status:'blocked',message:'ChatGPT conversation unavailable; nothing was sent'};
