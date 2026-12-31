@@ -258,7 +258,8 @@ export async function makeRelay({file, mcpToken, devices, sender=webhookSender()
     'tab_count','chatgpt_tab_count','loading_tab_count','active_tab_count','chat_home_count',
     'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
     'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
-    'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing']);
+    'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing',
+    'goal_id','goal_lane_id','removed_count']);
   const safeTelemetry=(raw,deviceId)=>{
     if(!raw||typeof raw!=='object'||Array.isArray(raw)||
       typeof raw.event!=='string'||!/^[a-z][a-z0-9_]{0,47}$/.test(raw.event))return null;
