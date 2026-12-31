@@ -771,6 +771,7 @@ test('third delivered goal window queues detached cleanup and closes only the ol
   ],{
     groups:[goalGroup,otherGroup],
     navigateOnSend:true,
+    hangAt:4,
     driverResults:[{status:'sent',chat_url:THIRD,message:'goal window delivered'}],
     state:{config:{url:'https://relay.example',token:'device',deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>({ok:true,json:async()=>{
@@ -785,8 +786,11 @@ test('third delivered goal window queues detached cleanup and closes only the ol
   f.sandbox.runningVersion=async()=>({update_state:'current'});
   const result=await f.sandbox.poll();
   assert.equal(result.status,'sent');
+  await waitFor(()=>f.calls.injections.length===4,
+    'the detached cleanup may begin after the browser job has already returned');
   assert.deepEqual(f.calls.removed||[],[],
-    'execute and delivery reporting do not wait for or perform tab cleanup');
+    'execute and delivery reporting do not wait for the background probe/removal');
+  f.releaseScript();
   await waitFor(()=>f.calls.removed?.length===1);
   assert.deepEqual(f.calls.removed,[40],'oldest safe tab in the matching goal group is closed');
   assert.ok(f.tabs.has(41),'the second goal tab remains open');
