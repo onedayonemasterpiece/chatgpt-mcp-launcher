@@ -16,14 +16,22 @@ const browserClaimExpiredResult=runInNewContext('('+claimExpiredResultSource.tri
 const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
+async function waitFor(predicate,message='condition') {
+  for(let i=0;i<200;i++) {
+    if(predicate())return;
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.fail('Timed out waiting for '+message);
+}
+
 function fixture(openTabs=[],opts={}) {
   const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],backgroundTimeouts:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[],alarms:[]};
   const state=opts.state||{}, deadlines=new Map();
   let releaseScript;
   const tabs=new Map(openTabs.map(t=>[t.id,{status:'complete',windowId:1,...t}]));
   let newTabId=100;
-  let newGroupId=500;
-  const groups=[];
+  const groups=(opts.groups||[]).map(group=>({...group}));
+  let newGroupId=groups.reduce((next,group)=>Math.max(next,group.id+1),500);
   let reads=0;
   const chrome={
     storage:{local:{get:async()=>({...state}),set:async value=>Object.assign(state,value)}},
@@ -43,7 +51,9 @@ function fixture(openTabs=[],opts={}) {
       },
       create:async(params)=>{
         calls.created.push(params);
-        const tab={id:newTabId++,windowId:3,status:'complete',url:params.url};
+        if(params.active===true)for(const existing of tabs.values())if(existing.windowId===3)existing.active=false;
+        const tab={id:newTabId++,windowId:3,status:'complete',url:params.url,
+          active:params.active===true,lastAccessed:Date.now()};
         tabs.set(tab.id,tab);
         return tab;
       },
@@ -66,9 +76,9 @@ function fixture(openTabs=[],opts={}) {
       },
     },
     tabGroups:{
-      query:async({windowId})=>{
-        calls.groupQueries.push(windowId);
-        return groups.filter(group=>group.windowId===windowId).map(group=>({...group}));
+      query:async({windowId}={})=>{
+        calls.groupQueries.push(windowId??null);
+        return groups.filter(group=>windowId===undefined||group.windowId===windowId).map(group=>({...group}));
       },
       update:async(groupId,properties)=>{
         const group=groups.find(item=>item.id===groupId);
@@ -102,10 +112,15 @@ function fixture(openTabs=[],opts={}) {
         return [{result:opts.recoveryByTab?.[params.target.tabId]||opts.recoveryEvidence||
           {status:'read',chat_url:CHAT,delivery_evidence:'unknown',evidence_kind:'unconfirmed'}}];
       }
-      if(opts.driverResults?.length) return [{result:opts.driverResults.shift()}];
-      return [{result:{
+      const result=opts.driverResults?.length?opts.driverResults.shift():{
         status:'sent',chat_url:params.args[0].chat_url??CHAT,message:'fixture send clicked',
-      }}];
+      };
+      if(opts.navigateOnSend&&['start','continue'].includes(params.args[0].action)&&
+          result?.status==='sent'&&result.chat_url) {
+        const tab=tabs.get(params.target.tabId);
+        if(tab)tab.url=result.chat_url;
+      }
+      return [{result}];
     }},
   };
   if(opts.noTabGroupsApi) {
@@ -128,7 +143,7 @@ function fixture(openTabs=[],opts={}) {
     fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
   return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,openChatTab:sandbox.openChatTab,
-    calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.([]),
+    calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.(opts.releaseValue??[]),
     fireDeadline:()=>{assert.equal(deadlines.size,1);[...deadlines.values()][0]();}};
 }
 
@@ -709,22 +724,6 @@ test('Relay-facing execute refuses close; cleanup is not a server action',async(
   assert.equal(f.calls.removed,undefined,'the Relay task executor cannot close tabs');
 });
 
-test('idle housekeeping closes only an old inactive verified tab after the Relay queue is empty',async()=>{
-  const stale=Date.now()-25*60*60_000;
-  const f=fixture([{id:40,url:CHAT,active:false,lastAccessed:stale},
-    {id:41,url:OTHER,active:true,lastAccessed:stale}],{
-    state:{config:{url:'https://relay.example',token:'device',enabled:true}},
-    fetch:async(url)=>({ok:true,json:async()=>url.includes('/device/poll')?
-      {job:null,jobs:[],reason:'queue_empty'}:{ok:true}})
-  });
-  f.sandbox.runningVersion=async()=>({update_state:'current'});
-  const result=await f.sandbox.poll();
-  assert.equal(result.idle,true);
-  for(let i=0;i<50&&!f.calls.removed?.length;i++)await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(f.calls.removed,[40],'only the stale, inactive, read-only verified tab is removed');
-  assert.ok(!f.calls.driverActions?.includes('close'),'cleanup uses a local probe, not a Relay close command');
-});
-
 test('book tabs join one named group in each Chrome window, including subsequent launches',async()=>{
   const f=fixture();
   const first=await f.sandbox.openChatTab({action:'start',book_task_id:'book-one'},{fresh:true});
@@ -759,6 +758,116 @@ test('different persistent goals get distinct named groups within the same windo
   assert.deepEqual(f.groups.map(group=>group.title),['RKB Comments','Goal Memory MCP']);
   assert.equal(new Set([...f.tabs.values()].map(tab=>tab.groupId)).size,2);
   assert.notEqual(f.groups[0].color,f.groups[1].color);
+});
+
+const THIRD='https://chatgpt.com/c/99999999-8888-7777-6666-555555555555';
+
+test('third delivered goal window queues detached cleanup and closes only the oldest tab in that goal group',async()=>{
+  const now=Date.now();
+  const goalId='research-goal';
+  const goalGroup={id:500,windowId:3,title:'Research Goal',color:'blue'};
+  const otherGroup={id:501,windowId:3,title:'Other Goal',color:'red'};
+  const f=fixture([
+    {id:40,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:500},
+    {id:41,url:OTHER,active:false,lastAccessed:now-4*60*60*1000,groupId:500},
+    {id:50,url:'https://chatgpt.com/c/22222222-3333-4444-5555-666666666666',
+      active:false,lastAccessed:now-9*60*60*1000,groupId:501},
+    {id:51,url:'https://chatgpt.com/c/33333333-4444-5555-6666-777777777777',
+      active:false,lastAccessed:now-7*60*60*1000,groupId:501},
+    {id:52,url:'https://chatgpt.com/c/44444444-5555-6666-7777-888888888888',
+      active:false,lastAccessed:now-6*60*60*1000,groupId:501},
+  ],{
+    groups:[goalGroup,otherGroup],
+    navigateOnSend:true,
+    hangAt:4,
+    releaseValue:[{result:{draft:false,answering:false}}],
+    driverResults:[{status:'sent',chat_url:THIRD,message:'goal window delivered'}],
+    state:{config:{url:'https://relay.example',token:'device',deviceId:'desktop',enabled:true}},
+    fetch:async(url,options)=>({ok:true,json:async()=>{
+      if(url.includes('/device/poll')) {
+        const job={id:'11111111-2222-4333-8444-555555555555',action:'start',
+          goal_id:goalId,goal_lane_id:'main',prompt:'Run the next goal window'};
+        return {jobs:[job],job,reason:'job_claimed'};
+      }
+      return {ok:true};
+    }}),
+  });
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  const result=await f.sandbox.poll();
+  assert.equal(result.status,'sent');
+  await waitFor(()=>f.calls.injections.length===4,
+    'the detached cleanup may begin after the browser job has already returned');
+  assert.deepEqual(f.calls.removed||[],[],
+    'execute and delivery reporting do not wait for the background probe/removal');
+  f.releaseScript();
+  await waitFor(()=>f.calls.removed?.length===1);
+  assert.deepEqual(f.calls.removed,[40],'oldest safe tab in the matching goal group is closed');
+  assert.ok(f.tabs.has(41),'the second goal tab remains open');
+  assert.ok(f.tabs.has(100),'the newly delivered third goal tab remains open');
+  assert.ok(f.tabs.has(50)&&f.tabs.has(51)&&f.tabs.has(52),
+    'a different goal group is not touched');
+});
+
+test('goal cleanup skips an unsafe oldest conversation and closes the next oldest safe one',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:60,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:600},
+    {id:61,url:OTHER,active:false,lastAccessed:now-4*60*60*1000,groupId:600},
+  ],{
+    groups:[{id:600,windowId:3,title:'Research Goal',color:'blue'}],
+    navigateOnSend:true,
+    driverResults:[{status:'sent',chat_url:THIRD,message:'goal window delivered'}],
+    probeByTab:{
+      60:{draft:true,answering:false},
+      61:{draft:false,answering:false},
+    },
+    state:{config:{url:'https://relay.example',token:'device',deviceId:'desktop',enabled:true}},
+    fetch:async(url)=>({ok:true,json:async()=>url.includes('/device/poll')?{
+      job:{id:'22222222-3333-4444-8555-666666666666',action:'start',
+        goal_id:'research-goal',goal_lane_id:'main',prompt:'Run the next goal window'},
+      jobs:[{id:'22222222-3333-4444-8555-666666666666',action:'start',
+        goal_id:'research-goal',goal_lane_id:'main',prompt:'Run the next goal window'}],
+      reason:'job_claimed',
+    }:{ok:true}}),
+  });
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  await f.sandbox.poll();
+  await waitFor(()=>f.calls.removed?.length===1);
+  assert.deepEqual(f.calls.removed,[61]);
+  assert.ok(f.tabs.has(60),'the draft-bearing oldest conversation is preserved');
+  assert.ok(f.tabs.has(100),'the current goal window is preserved');
+});
+
+test('goal cleanup yields while a queue poll is active and does not hold the queue lock',async()=>{
+  let resolvePoll, pollRequested=false;
+  const now=Date.now();
+  const f=fixture([
+    {id:70,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:700},
+    {id:71,url:OTHER,active:false,lastAccessed:now-4*60*60*1000,groupId:700},
+    {id:72,url:THIRD,active:true,lastAccessed:now-1000,groupId:700},
+  ],{
+    groups:[{id:700,windowId:3,title:'Research Goal',color:'blue'}],
+    hangAt:2,
+    state:{launcherGoalTabCleanup:['research-goal'],
+      config:{url:'https://relay.example',token:'device',deviceId:'desktop',enabled:true}},
+    fetch:async(url)=>url.includes('/device/poll')?new Promise(resolve=>{
+      pollRequested=true;
+      resolvePoll=()=>resolve({ok:true,json:async()=>({job:null,jobs:[],reason:'device_has_claimed_job'})});
+    }):({ok:true,json:async()=>({ok:true})}),
+  });
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  const cleanup=f.sandbox.closePendingGoalTabsWhenIdle();
+  await waitFor(()=>f.calls.injections.length===2);
+  const poll=f.sandbox.poll();
+  await waitFor(()=>pollRequested);
+  f.releaseScript();
+  await cleanup;
+  assert.deepEqual(f.calls.removed||[],[],
+    'once ordinary queue polling starts, cleanup abandons the candidate before tabs.remove');
+  resolvePoll();
+  await poll;
+  assert.deepEqual(f.calls.removed||[],[],
+    'a non-idle poll does not restart tab cleanup');
 });
 
 test('book Stop also groups an already-open book conversation',async()=>{
@@ -861,22 +970,29 @@ test('a future scheduled task stays local and arms its exact Chrome alarm',async
   assert.deepEqual(scheduledAlarm,{name:'chatgpt-mcp-launcher-scheduled',when:future});
 });
 
-test('idle local housekeeping runs while a future task waits, without Relay or blocking the poll',async()=>{
+test('idle goal-group cleanup runs while its next scheduled window waits, without touching ordinary tabs',async()=>{
   const future=Date.now()+10*60_000;
-  const old=Date.now()-25*60*60_000;
-  const queued=[{id:'later-offline',action:'read',chat_url:CHAT,scheduled_at:new Date(future).toISOString()}];
-  const f=fixture([{id:21,url:CHAT,active:false,lastAccessed:old}],{state:{
+  const now=Date.now();
+  const goalId='rkb-comments';
+  const queued=[{id:'later-goal-window',action:'start',goal_id:goalId,goal_lane_id:'comments',
+    prompt:'Next persistent goal window',scheduled_at:new Date(future).toISOString()}];
+  const f=fixture([
+    {id:21,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:500},
+    {id:22,url:OTHER,active:false,lastAccessed:now-4*60*60*1000,groupId:500},
+    {id:23,url:THIRD,active:true,lastAccessed:now-1000,groupId:500},
+    {id:24,url:'https://chatgpt.com/c/55555555-6666-7777-8888-999999999999',
+      active:false,lastAccessed:now-12*60*60*1000},
+  ],{groups:[{id:500,windowId:3,title:'RKB Comments',color:'blue'}],state:{
     config:{enabled:false,url:null,token:null},launcherTaskQueue:queued,
   }});
-  let executions=0;
-  f.sandbox.execute=async()=>{executions++;return {status:'read',chat_url:CHAT};};
   const result=await f.sandbox.poll();
-  assert.equal(executions,0,'future task is not executed early');
   assert.equal(result.waiting_until,new Date(future).toISOString());
-  assert.deepEqual(f.state.launcherTaskQueue,queued,'future work remains durable in Chrome storage');
-  for(let i=0;i<100&&!(f.calls.removed||[]).includes(21);i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.state.launcherTaskQueue,queued,'future goal work remains durable in Chrome storage');
+  await waitFor(()=>f.calls.removed?.length===1);
   assert.deepEqual(f.calls.removed,[21],
-    'idle cleanup runs locally while Relay is unavailable and a scheduled task is waiting');
+    'the existing goal group is reduced to two while the next window is scheduled in the future');
+  assert.ok(f.tabs.has(22)&&f.tabs.has(23),'the two newer tabs in this goal group remain open');
+  assert.ok(f.tabs.has(24),'an ungrouped ordinary ChatGPT conversation is never counted or closed');
 });
 
 test('popup reads upcoming scheduled tasks from the existing durable local queue',async()=>{

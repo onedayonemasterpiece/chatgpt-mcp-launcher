@@ -13,12 +13,13 @@ const LOCAL_QUEUE_LIMIT=64;
 const LOCAL_REPORT_LIMIT=255;
 const LOCAL_KNOWN_JOB_LIMIT=320;
 const LOCAL_RETENTION_MS=3*24*60*60_000;
-const HOUSEKEEPING_AGE_MS=24*60*60_000;
+const GOAL_CLEANUP_KEY='launcherGoalTabCleanup';
 let polling = false;
 let reportFlushPromise=null;
 let heartbeatPromise=null;
 let pendingReportsWrite=Promise.resolve();
-let housekeepingRunning=false;
+let goalTabCleanupRunning=false;
+let goalTabCleanupWrite=Promise.resolve();
 const api = {get: keys=>chrome.storage.local.get(keys),set: value=>chrome.storage.local.set(value),
   remove:keys=>chrome.storage.local.remove(keys)};
 const TELEMETRY_PREFIX='launcherTelemetryEvent:';
@@ -36,7 +37,7 @@ const TELEMETRY_FIELDS=new Set(['job_id','action','stage','phase','reason','outc
   'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
   'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
   'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing',
-  'scheduled_delay_ms','local_queue_depth','report_queue_depth']);
+  'scheduled_delay_ms','local_queue_depth','report_queue_depth','goal_id','goal_lane_id','removed_count']);
 let telemetryWrite=Promise.resolve();
 let telemetryStorageFailures=0;
 let telemetrySequence=0;
@@ -652,6 +653,24 @@ async function refreshPluginTools(job) {
   if(out.status==='refreshed') await traceStage('chrome_tabs_remove',job,()=>chrome.tabs.remove(tab.id));
   return {status:out.status,chat_url:null,message:out.message||''};
 }
+function enqueueGoalTabCleanup(goalId) {
+  if(typeof goalId!=='string'||!goalId.trim())return;
+  const normalized=goalId.trim();
+  const write=goalTabCleanupWrite.then(async()=>{
+    const saved=await api.get(GOAL_CLEANUP_KEY);
+    const pending=Array.isArray(saved[GOAL_CLEANUP_KEY])?
+      saved[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
+    // Keep repeated requests as separate markers. A new window for the same
+    // goal may arrive while a cleanup pass is processing the earlier marker.
+    pending.push(normalized);
+    await api.set({[GOAL_CLEANUP_KEY]:pending.slice(-64)});
+  }).catch(error=>{
+    void recordTelemetry('goal_tab_cleanup_enqueue_error',{
+      goal_id:normalized,error_name:error?.name||'Error',
+    });
+  });
+  goalTabCleanupWrite=write;
+}
 async function execute(job) {
   if(job.action==='refresh_tools') return refreshPluginTools(job);
   if(!['start','continue','open','read','reconcile','book_stop'].includes(job.action))throw Error('Unsupported browser action');
@@ -722,7 +741,7 @@ async function execute(job) {
       evidence_kind:found.evidence_kind,
       execution_evidence:found.execution_evidence==='page_completed'?'page_completed':'unknown'};
   }
-  const tab=exactReconcileTab||await openChatTab(job);
+  let tab=exactReconcileTab||await openChatTab(job);
   if(tab?.blocked) return {status:'blocked',message:tab.message};
   await awaitTab(tab.id);
   if(job.action==='open')return {status:'opened',chat_url:job.chat_url,
@@ -742,6 +761,7 @@ async function execute(job) {
       const observed=probe?.result;
       if(observed?.delivery_evidence==='sent' &&
           (job.action==='start'?validChatUrl(observed.chat_url):sameConversationUrl(observed.chat_url,job.chat_url))) {
+        if(job.action==='start'&&job.goal_id)enqueueGoalTabCleanup(job.goal_id);
         return {status:'sent',chat_url:observed.chat_url,
           message:'Delivery recovered after frame navigation from a visible per-job marker; no retry'};
       }
@@ -752,6 +772,7 @@ async function execute(job) {
     // A reused "New chat" tab holds someone's unsent draft; nothing was typed
     // there, so start once more in a fresh tab instead of blocking.
     const fresh=await openChatTab(job,{fresh:true});
+    tab=fresh;
     await awaitTab(fresh.id);
     await waitAfterOpening();
     result=await runDriver(script,fresh,{...job,prompt});
@@ -772,6 +793,10 @@ async function execute(job) {
     out.reply_generating=result.result.reply_generating===true;
     out.last_user_text=typeof result.result.last_user_text==='string' ? result.result.last_user_text.slice(0,2000) : null;
   }
+  // Enqueue a tiny local marker only. Tab inspection and removal happen later,
+  // detached from this job, after the current Relay/local queue pass has drained.
+  if(job.action==='start'&&out.status==='sent'&&validChatUrl(out.chat_url)&&job.goal_id)
+    enqueueGoalTabCleanup(job.goal_id);
   return out;
 }
 async function updatePendingReports(mutator,extra={}) {
@@ -966,82 +991,209 @@ async function runLocalTaskQueue(pollId,version=null,config=null) {
     ...(scheduled!==null?{next_scheduled_at:new Date(scheduled).toISOString()}:{})}:
     scheduled!==null?{idle:true,waiting_until:new Date(scheduled).toISOString()}:null;
 }
-async function closeIdleChatTabs() {
-  if(housekeepingRunning||polling)return;
-  housekeepingRunning=true;
+async function closePendingGoalTabsWhenIdle() {
+  if(goalTabCleanupRunning||polling)return;
+  goalTabCleanupRunning=true;
   const started=Date.now();
-  let candidates=[];
-  const yieldToBrowser=()=>{
-    void recordTelemetry('housekeeping_pass',{count:candidates.length,duration_ms:Date.now()-started,
-      outcome:'yielded',reason:'browser_busy'});
-  };
-  const skip=(tab,reason,error)=>{
-    void recordTelemetry('housekeeping_candidate_skip',{tab_id:tab.id,reason,
-      error_name:error?.name||undefined});
-  };
+  let removedTotal=0,handled=0;
+  const event=(name,goalId,fields={})=>recordTelemetry(name,{
+    ...(goalId?{goal_id:goalId}:{}),duration_ms:Date.now()-started,...fields,
+  });
+  const skip=(goalId,tab,reason,error)=>event('goal_tab_cleanup_candidate_skipped',goalId,{
+    tab_id:tab.id,reason,error_name:error?.name||undefined,
+  });
   try {
-    const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
-    if(polling){yieldToBrowser();return;}
-    const cutoff=Date.now()-HOUSEKEEPING_AGE_MS;
-    candidates=tabs.filter(tab=>Number.isInteger(tab.id)&&!tab.active&&
-      Number.isFinite(tab.lastAccessed)&&tab.lastAccessed<=cutoff&&validChatUrl(tab.url))
-      .sort((a,b)=>a.lastAccessed-b.lastAccessed);
-    if(!candidates.length) {
-      void recordTelemetry('housekeeping_pass',{count:0,duration_ms:Date.now()-started,outcome:'no_candidates'});
+    await goalTabCleanupWrite;
+    if(polling)return;
+
+    const saved=await api.get([GOAL_CLEANUP_KEY,LOCAL_TASK_QUEUE_KEY]);
+    const localQueue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+    // A scheduled goal window may already be preloaded before this release's
+    // first cleanup pass. Its goal_id lets us reconcile an existing group now,
+    // without waiting for another window to be opened.
+    const queuedGoalIds=localQueue.map(job=>job?.goal_id)
+      .filter(id=>typeof id==='string'&&id.trim());
+    const storedPending=Array.isArray(saved[GOAL_CLEANUP_KEY])?
+      saved[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
+    const snapshotCounts=new Map();
+    for(const id of storedPending)snapshotCounts.set(id,(snapshotCounts.get(id)||0)+1);
+    const pending=[...new Set([...storedPending,...queuedGoalIds]
+      .filter(id=>typeof id==='string'&&id.trim()))];
+    // Do not start a slow inspection if a locally preloaded window is due now
+    // or within the next ten seconds. The scheduled alarm gets first priority.
+    const nextDue=localQueue.map(jobScheduleAt).filter(at=>at!==null).sort((a,b)=>a-b)[0];
+    if(localQueue.some(job=>jobScheduleAt(job)===null)||
+      nextDue!==undefined&&nextDue<=Date.now()+10_000) {
+      void event('goal_tab_cleanup_pass',null,{count:pending.length,outcome:'yielded',reason:'scheduled_or_queued_work'});
       return;
     }
-    void recordTelemetry('housekeeping_pass',{count:candidates.length,outcome:'started'});
-    for(const candidate of candidates) {
-      if(polling){yieldToBrowser();return;}
-      const job={id:globalThis.crypto?.randomUUID?.()||String(Date.now()),action:'probe',local_housekeeping:true};
-      let observed;
+    if(!pending.length)return;
+    void event('goal_tab_cleanup_pass',null,{count:pending.length,outcome:'started'});
+
+    const keep=[];
+    for(const goalId of pending) {
+      if(polling) {
+        keep.push(...pending.slice(pending.indexOf(goalId)));
+        break;
+      }
+      let complete=false,blockedReason=null,memberCount=null;
       try {
-        observed=(await runDriver(driverScript(),candidate,{...job,action:'probe'},{timeoutMs:5000}))?.result;
+        if(typeof chrome.tabGroups?.query!=='function') {
+          blockedReason='tab_groups_unavailable';
+        } else {
+          const title=goalTabGroupTitle(goalId);
+          // Goal groups already exist and are scoped by Chrome window. Match the
+          // title generated by tabGroupSpec(goal_id), across all windows.
+          const groups=await chrome.tabGroups.query({});
+          if(polling) {
+            blockedReason='browser_busy';
+          } else {
+            const groupIds=new Set(groups.filter(group=>group.title===title&&Number.isInteger(group.id))
+              .map(group=>group.id));
+            if(!groupIds.size) {
+              // No such goal group is open; the owner may have closed all of its windows.
+              complete=true;
+            } else {
+              const isGoalTab=tab=>Number.isInteger(tab?.id)&&groupIds.has(tab.groupId)&&validChatUrl(tab.url);
+              let members=(await chrome.tabs.query({})).filter(isGoalTab);
+              memberCount=members.length;
+              if(members.length<=2) {
+                complete=true;
+              } else {
+                // Keep closing the oldest safe non-active member until this
+                // particular goal has at most two tabs, or normal queue work starts.
+                while(members.length>2&&!polling) {
+                  const candidates=members.filter(tab=>!tab.active&&Number.isFinite(tab.lastAccessed))
+                    .sort((a,b)=>a.lastAccessed-b.lastAccessed||a.id-b.id);
+                  let removedOne=false;
+                  for(const candidate of candidates) {
+                    if(polling)break;
+                    const probeJob={
+                      id:globalThis.crypto?.randomUUID?.()||String(Date.now()),
+                      action:'probe',local_housekeeping:true,
+                    };
+                    let observed;
+                    try {
+                      observed=(await runDriver(driverScript(),candidate,probeJob,{timeoutMs:5000}))?.result;
+                    } catch(error) {
+                      await skip(goalId,candidate,'probe_error',error);
+                      continue;
+                    }
+                    if(polling)break;
+                    if(!observed||observed.draft!==false||observed.answering!==false) {
+                      await skip(goalId,candidate,observed?.draft===true?'draft_present':
+                        observed?.answering===true?'assistant_answering':'probe_incomplete');
+                      continue;
+                    }
+                    let current;
+                    try {
+                      current=await chrome.tabs.get(candidate.id);
+                    } catch(error) {
+                      await skip(goalId,candidate,'candidate_missing',error);
+                      continue;
+                    }
+                    if(polling)break;
+                    if(!current||current.active||!groupIds.has(current.groupId)||
+                      !sameConversationUrl(current.url,candidate.url)||
+                      !Number.isFinite(current.lastAccessed)) {
+                      await skip(goalId,candidate,'candidate_changed');
+                      continue;
+                    }
+                    // Refresh group membership immediately before the destructive call.
+                    const latest=(await chrome.tabs.query({})).filter(isGoalTab);
+                    memberCount=latest.length;
+                    if(polling)break;
+                    if(latest.length<=2) {
+                      members=latest;
+                      complete=true;
+                      break;
+                    }
+                    const latestCandidate=latest.find(tab=>tab.id===candidate.id);
+                    if(!latestCandidate||latestCandidate.active||
+                      latestCandidate.lastAccessed!==current.lastAccessed) {
+                      members=latest;
+                      await skip(goalId,candidate,'candidate_changed');
+                      continue;
+                    }
+                    await chrome.tabs.remove(candidate.id);
+                    members=latest.filter(tab=>tab.id!==candidate.id);
+                    memberCount=members.length;
+                    removedTotal++;
+                    removedOne=true;
+                    await event('goal_tab_cleanup_closed',goalId,{
+                      tab_id:candidate.id,count:members.length,outcome:'removed',
+                    });
+                    break; // Recount and choose the next oldest on the next loop iteration.
+                  }
+                  if(polling) {
+                    blockedReason='browser_busy';
+                    break;
+                  }
+                  if(complete)break;
+                  if(!removedOne) {
+                    blockedReason='no_safe_inactive_candidate';
+                    break;
+                  }
+                }
+                if(members.length<=2)complete=true;
+                else if(polling)blockedReason='browser_busy';
+              }
+            }
+          }
+        }
       } catch(error) {
-        skip(candidate,'probe_error',error);
-        continue;
+        blockedReason='cleanup_error';
+        await event('goal_tab_cleanup_error',goalId,{outcome:'error',error_name:error?.name||'Error'});
       }
-      if(polling){yieldToBrowser();return;}
-      if(!observed) {
-        skip(candidate,'probe_unavailable');
-        continue;
+      handled++;
+      if(!complete)keep.push(goalId);
+      if(blockedReason) {
+        await event('goal_tab_cleanup_deferred',goalId,{
+          count:memberCount,outcome:'deferred',reason:blockedReason,
+        });
+      } else {
+        await event('goal_tab_cleanup_satisfied',goalId,{count:memberCount,outcome:'satisfied'});
       }
-      if(observed.draft!==false) {
-        skip(candidate,observed.draft===true?'draft_present':'probe_incomplete');
-        continue;
-      }
-      if(observed.answering!==false) {
-        skip(candidate,observed.answering===true?'assistant_answering':'probe_incomplete');
-        continue;
-      }
-      let current;
-      try {
-        current=await chrome.tabs.get(candidate.id);
-      } catch(error) {
-        skip(candidate,'candidate_missing',error);
-        continue;
-      }
-      if(polling){yieldToBrowser();return;}
-      if(!current||current.active||!Number.isFinite(current.lastAccessed)||
-        current.lastAccessed>Date.now()-HOUSEKEEPING_AGE_MS||
-        !sameConversationUrl(current.url,candidate.url)) {
-        skip(candidate,'candidate_changed');
-        continue;
-      }
-      try {
-        await chrome.tabs.remove(candidate.id);
-        void recordTelemetry('housekeeping_closed',{tab_id:candidate.id,duration_ms:Date.now()-started,
-          outcome:'removed'});
-        return;
-      } catch(error) {
-        skip(candidate,'remove_error',error);
+      if(polling) {
+        const index=pending.indexOf(goalId);
+        keep.push(...pending.slice(index+1));
+        break;
       }
     }
-    void recordTelemetry('housekeeping_pass',{count:candidates.length,duration_ms:Date.now()-started,
-      outcome:'no_safe_candidate'});
+    if(!polling&&handled<pending.length) {
+      for(const goalId of pending.slice(handled))if(!keep.includes(goalId))keep.push(goalId);
+    }
+    // Serialize the final reconciliation with new enqueues. Only consume
+    // markers observed at pass start; requests added during this pass survive,
+    // including a second window for a goal currently being cleaned.
+    const persist=goalTabCleanupWrite.then(async()=>{
+      const latest=await api.get(GOAL_CLEANUP_KEY);
+      const current=Array.isArray(latest[GOAL_CLEANUP_KEY])?
+        latest[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
+      const currentCounts=new Map();
+      for(const id of current)currentCounts.set(id,(currentCounts.get(id)||0)+1);
+      const addedDuringPass=[];
+      for(const [id,count] of currentCounts) {
+        if(count>(snapshotCounts.get(id)||0))addedDuringPass.push(id);
+      }
+      const remaining=[...new Set([...keep,...addedDuringPass])];
+      await api.set({[GOAL_CLEANUP_KEY]:remaining.slice(-64)});
+    });
+    goalTabCleanupWrite=persist.catch(error=>{
+      void event('goal_tab_cleanup_persist_error',null,{error_name:error?.name||'Error'});
+    });
+    await goalTabCleanupWrite;
+    await event('goal_tab_cleanup_pass',null,{
+      count:pending.length,removed_count:removedTotal,
+      outcome:polling?'yielded':keep.length?'deferred':'completed',
+    });
   } catch(error) {
-    void recordTelemetry('housekeeping_error',{duration_ms:Date.now()-started,error_name:error?.name||'Error'});
-  } finally {housekeepingRunning=false;}
+    await event('goal_tab_cleanup_pass',null,{
+      count:0,removed_count:removedTotal,outcome:'error',reason:error?.name||'Error',
+    });
+  } finally {
+    goalTabCleanupRunning=false;
+  }
 }
 async function poll() {
   const pollId=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1161,7 +1313,7 @@ async function poll() {
     void recordTelemetry('poll_end',{poll_id:pollId,duration_ms:Date.now()-pollStarted,
       outcome,job_id:activePoll?.job_id,storage_failures:telemetryStorageFailures});
     polling=false;activePoll=null;
-    if(idleHousekeeping)void closeIdleChatTabs();
+    if(idleHousekeeping)void goalTabCleanupWrite.then(()=>closePendingGoalTabsWhenIdle());
   }
 }
 chrome.runtime.onInstalled.addListener(()=>{void recordTelemetry('runtime_installed');void setAlarm();void armDevReload();void poll();});
