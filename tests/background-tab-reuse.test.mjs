@@ -970,22 +970,29 @@ test('a future scheduled task stays local and arms its exact Chrome alarm',async
   assert.deepEqual(scheduledAlarm,{name:'chatgpt-mcp-launcher-scheduled',when:future});
 });
 
-test('idle local housekeeping runs while a future task waits, without Relay or blocking the poll',async()=>{
+test('idle goal-group cleanup runs while its next scheduled window waits, without touching ordinary tabs',async()=>{
   const future=Date.now()+10*60_000;
-  const old=Date.now()-25*60*60_000;
-  const queued=[{id:'later-offline',action:'read',chat_url:CHAT,scheduled_at:new Date(future).toISOString()}];
-  const f=fixture([{id:21,url:CHAT,active:false,lastAccessed:old}],{state:{
+  const now=Date.now();
+  const goalId='rkb-comments';
+  const queued=[{id:'later-goal-window',action:'start',goal_id:goalId,goal_lane_id:'comments',
+    prompt:'Next persistent goal window',scheduled_at:new Date(future).toISOString()}];
+  const f=fixture([
+    {id:21,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:500},
+    {id:22,url:OTHER,active:false,lastAccessed:now-4*60*60*1000,groupId:500},
+    {id:23,url:THIRD,active:true,lastAccessed:now-1000,groupId:500},
+    {id:24,url:'https://chatgpt.com/c/55555555-6666-7777-8888-999999999999',
+      active:false,lastAccessed:now-12*60*60*1000},
+  ],{groups:[{id:500,windowId:3,title:'RKB Comments',color:'blue'}],state:{
     config:{enabled:false,url:null,token:null},launcherTaskQueue:queued,
   }});
-  let executions=0;
-  f.sandbox.execute=async()=>{executions++;return {status:'read',chat_url:CHAT};};
   const result=await f.sandbox.poll();
-  assert.equal(executions,0,'future task is not executed early');
   assert.equal(result.waiting_until,new Date(future).toISOString());
-  assert.deepEqual(f.state.launcherTaskQueue,queued,'future work remains durable in Chrome storage');
-  for(let i=0;i<100&&!(f.calls.removed||[]).includes(21);i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.state.launcherTaskQueue,queued,'future goal work remains durable in Chrome storage');
+  await waitFor(()=>f.calls.removed?.length===1);
   assert.deepEqual(f.calls.removed,[21],
-    'idle cleanup runs locally while Relay is unavailable and a scheduled task is waiting');
+    'the existing goal group is reduced to two while the next window is scheduled in the future');
+  assert.ok(f.tabs.has(22)&&f.tabs.has(23),'the two newer tabs in this goal group remain open');
+  assert.ok(f.tabs.has(24),'an ungrouped ordinary ChatGPT conversation is never counted or closed');
 });
 
 test('popup reads upcoming scheduled tasks from the existing durable local queue',async()=>{
