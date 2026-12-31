@@ -135,7 +135,7 @@ function fixture(openTabs=[],opts={}) {
     fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
   return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,openChatTab:sandbox.openChatTab,
-    calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.([]),
+    calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.(opts.releaseValue??[]),
     fireDeadline:()=>{assert.equal(deadlines.size,1);[...deadlines.values()][0]();}};
 }
 
@@ -772,6 +772,7 @@ test('third delivered goal window queues detached cleanup and closes only the ol
     groups:[goalGroup,otherGroup],
     navigateOnSend:true,
     hangAt:4,
+    releaseValue:[{result:{draft:false,answering:false}}],
     driverResults:[{status:'sent',chat_url:THIRD,message:'goal window delivered'}],
     state:{config:{url:'https://relay.example',token:'device',deviceId:'desktop',enabled:true}},
     fetch:async(url,options)=>({ok:true,json:async()=>{
