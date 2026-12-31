@@ -95,17 +95,40 @@ test('Relay logs poll decisions and accepts only safe extension telemetry metada
       prompt:'PRIVATE PROMPT MUST NEVER ENTER TELEMETRY',
       chat_url:'https://chatgpt.com/c/private-chat-id',
       token:DEVICE_TOKEN,
+    },{
+      event_id:'22222222-3333-4444-8555-666666666666',
+      worker_id:'mayak-worker-1',
+      worker_loaded_at:new Date().toISOString(),
+      revision:REV,
+      at:new Date().toISOString(),
+      event:'goal_tab_cleanup_closed',
+      goal_id:'goal-memory-mcp',
+      goal_lane_id:'main',
+      tab_id:77,
+      count:2,
+      removed_count:1,
+      outcome:'removed',
+      prompt:'PRIVATE PROMPT MUST NEVER ENTER TELEMETRY',
+      chat_url:'https://chatgpt.com/c/private-chat-id',
+      token:DEVICE_TOKEN,
     }],
   });
   assert.equal(telemetry.status,200);
-  assert.equal(telemetry.data.telemetry_accepted,1);
-  assert.equal(logged.findLast(item=>item.event==='device_heartbeat').telemetry_received,1);
-  assert.equal(logged.findLast(item=>item.event==='device_heartbeat').telemetry_accepted,1);
-  const event=logged.findLast(item=>item.event==='extension_telemetry');
-  assert.equal(event.telemetry_event,'poll_skipped_busy');
+  assert.equal(telemetry.data.telemetry_accepted,2);
+  assert.equal(logged.findLast(item=>item.event==='device_heartbeat').telemetry_received,2);
+  assert.equal(logged.findLast(item=>item.event==='device_heartbeat').telemetry_accepted,2);
+  const events=logged.filter(item=>item.event==='extension_telemetry');
+  const event=events.find(item=>item.telemetry_event==='poll_skipped_busy');
   assert.equal(event.device_id,'desktop');
   assert.equal(event.worker_id,'mayak-worker-1');
   assert.equal(event.claimed_job_id,job.id);
+  const close=events.find(item=>item.telemetry_event==='goal_tab_cleanup_closed');
+  assert.equal(close.goal_id,'goal-memory-mcp');
+  assert.equal(close.goal_lane_id,'main');
+  assert.equal(close.tab_id,77);
+  assert.equal(close.count,2);
+  assert.equal(close.removed_count,1);
+  assert.equal(close.outcome,'removed');
   const serialized=JSON.stringify(logged);
   assert.equal(serialized.includes('PRIVATE PROMPT MUST NEVER ENTER TELEMETRY'),false);
   assert.equal(serialized.includes('private-chat-id'),false);
