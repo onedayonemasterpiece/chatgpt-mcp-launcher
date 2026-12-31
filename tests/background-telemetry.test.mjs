@@ -170,14 +170,20 @@ test('a pending status heartbeat never holds the poll lock or starts overlapping
     'heartbeat latency does not masquerade as an active browser job');
 });
 
-test('idle housekeeping skips unsafe old chats and closes the next safe candidate',async()=>{
+test('idle housekeeping closes a safe tab within the 3-hour crash horizon and keeps recent/active tabs',async()=>{
   const now=Date.now();
-  const chatTab=(id,ageHours)=>({
+  const chatTab=(id,ageMinutes,active=false)=>({
     id,url:`https://chatgpt.com/c/00000000-0000-4000-8000-${String(id).padStart(12,'0')}`,
-    active:false,lastAccessed:now-ageHours*60*60*1000,status:'complete',
+    active,lastAccessed:now-ageMinutes*60*1000,status:'complete',
   });
   const h=workerHarness({
-    initialTabs:[chatTab(11,30),chatTab(12,29),chatTab(13,28)],
+    initialTabs:[
+      chatTab(11,110),
+      chatTab(12,90),
+      chatTab(13,65),
+      chatTab(14,15),
+      chatTab(15,100,true),
+    ],
     probes:{
       11:{draft:true,answering:false},
       12:{draft:false,answering:true},
@@ -187,18 +193,42 @@ test('idle housekeeping skips unsafe old chats and closes the next safe candidat
   const result=await h.sandbox.poll();
   assert.equal(result.commands_disabled,true);
   await waitFor(()=>h.removedTabs.length===1);
-  assert.deepEqual(h.removedTabs,[13],'the first two unsafe tabs remain open; the third safe tab is closed');
+  assert.deepEqual(h.removedTabs,[13],
+    'within a 3-hour session the safe 65-minute idle tab closes; draft, generating, recent and active tabs stay open');
 
   await waitFor(()=>localTelemetry(h.state).some(event=>event.event==='housekeeping_closed'));
   const events=localTelemetry(h.state);
+  const started=events.find(event=>event.event==='housekeeping_pass'&&event.outcome==='started');
+  assert.equal(started.count,3,'only inactive ChatGPT tabs idle at least 30 minutes are candidates');
   const skips=events.filter(event=>event.event==='housekeeping_candidate_skip');
   assert.deepEqual(skips.map(event=>[event.tab_id,event.reason]),[
     [11,'draft_present'],[12,'assistant_answering'],
   ]);
+  assert.deepEqual(h.removedTabs,[13]);
+  assert.ok(h.state,'the telemetry stays in the existing local extension store');
   const closed=events.find(event=>event.event==='housekeeping_closed');
   assert.equal(closed.tab_id,13);
   assert.equal(closed.outcome,'removed');
   assert.ok(closed.duration_ms>=0);
+  assert.ok(h.removedTabs.includes(13));
+  assert.ok(!h.removedTabs.includes(14),'a tab accessed 15 minutes ago is protected');
+  assert.ok(!h.removedTabs.includes(15),'an active tab is protected');
+});
+
+test('idle housekeeping does not remove any tab that has not been idle for 30 minutes',async()=>{
+  const now=Date.now();
+  const h=workerHarness({
+    initialTabs:[
+      {id:21,url:'https://chatgpt.com/c/00000000-0000-4000-8000-000000000021',
+        active:false,lastAccessed:now-20*60*1000,status:'complete'},
+      {id:22,url:'https://chatgpt.com/c/00000000-0000-4000-8000-000000000022',
+        active:true,lastAccessed:now-2*60*60*1000,status:'complete'},
+    ],
+  });
+  await h.sandbox.poll();
+  await waitFor(()=>localTelemetry(h.state).some(event=>event.event==='housekeeping_pass'&&event.outcome==='no_candidates'));
+  assert.deepEqual(h.removedTabs,[]);
+  assert.equal(localTelemetry(h.state).some(event=>event.event==='housekeeping_closed'),false);
 });
 
 test('TRACE_STAGE records categorical page-driver outcomes without accepting private content',async()=>{
