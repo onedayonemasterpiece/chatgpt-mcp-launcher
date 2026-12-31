@@ -16,6 +16,14 @@ const browserClaimExpiredResult=runInNewContext('('+claimExpiredResultSource.tri
 const CHAT='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER='https://chatgpt.com/c/11111111-2222-3333-4444-555555555555';
 
+async function waitFor(predicate,message='condition') {
+  for(let i=0;i<200;i++) {
+    if(predicate())return;
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.fail('Timed out waiting for '+message);
+}
+
 function fixture(openTabs=[],opts={}) {
   const calls={created:[],updated:[],windows:[],injections:[],reloads:[],delays:[],backgroundTimeouts:[],groupCreated:[],grouped:[],groupQueries:[],groupUpdates:[],alarms:[]};
   const state=opts.state||{}, deadlines=new Map();
