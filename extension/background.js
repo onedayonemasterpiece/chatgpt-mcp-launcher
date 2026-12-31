@@ -36,7 +36,7 @@ const TELEMETRY_FIELDS=new Set(['job_id','action','stage','phase','reason','outc
   'chat_conversation_count','chat_settings_count','other_tab_count','window_count','grouped_tab_count',
   'active_window_tab_count','count','attempt','result_code','browser_busy_ms','poll_duration_ms',
   'worker_age_ms','telemetry_dropped','event_source','category','queue_depth','verified','active','is_window_closing',
-  'scheduled_delay_ms','local_queue_depth','report_queue_depth']);
+  'scheduled_delay_ms','local_queue_depth','report_queue_depth','goal_id','goal_lane_id','removed_count']);
 let telemetryWrite=Promise.resolve();
 let telemetryStorageFailures=0;
 let telemetrySequence=0;
@@ -433,6 +433,112 @@ async function groupChatTab(job,tab) {
     return tab;
   }
 }
+async function enforceGoalTabLimit(job,currentTabId,currentChatUrl) {
+  if(job?.book_task_id||typeof job?.goal_id!=='string'||!job.goal_id||
+    typeof job?.goal_lane_id!=='string'||!job.goal_lane_id||
+    !Number.isInteger(currentTabId)||!validChatUrl(currentChatUrl))return;
+  const spec=tabGroupSpec(job);
+  if(!spec)return;
+  const started=Date.now();
+  const emit=(event,fields={})=>recordTelemetry(event,{
+    goal_id:job.goal_id,goal_lane_id:job.goal_lane_id,
+    duration_ms:Date.now()-started,...fields,
+  });
+  const skip=(tab,reason,error)=>emit('goal_tab_candidate_skip',{
+    tab_id:tab.id,reason,error_name:error?.name||undefined,
+  });
+  try {
+    if(typeof chrome.tabGroups?.query!=='function') {
+      await emit('goal_tab_limit_deferred',{outcome:'deferred',reason:'tab_groups_unavailable'});
+      return;
+    }
+    // Existing group titles are the durable identity already attached to each
+    // goal window. Query every window: a goal can have tabs in more than one.
+    const groups=await traceStage('chrome_tab_group_query',job,()=>chrome.tabGroups.query({}));
+    const groupIds=new Set(groups.filter(group=>group.title===spec.title&&Number.isInteger(group.id))
+      .map(group=>group.id));
+    if(!groupIds.size) {
+      await emit('goal_tab_limit_deferred',{outcome:'deferred',reason:'goal_group_missing'});
+      return;
+    }
+    const isGoalTab=tab=>Number.isInteger(tab?.id)&&groupIds.has(tab.groupId)&&validChatUrl(tab.url);
+    let members=(await traceStage('chrome_tabs_query',job,()=>chrome.tabs.query({}))).filter(isGoalTab);
+    if(!members.some(tab=>tab.id===currentTabId&&sameConversationUrl(tab.url,currentChatUrl))) {
+      await emit('goal_tab_limit_deferred',{count:members.length,outcome:'deferred',
+        reason:'delivered_tab_not_grouped'});
+      return;
+    }
+    if(members.length<=2) {
+      await emit('goal_tab_limit_checked',{count:members.length,outcome:'within_limit'});
+      return;
+    }
+    await emit('goal_tab_limit_started',{count:members.length,outcome:'over_limit'});
+    // Prefer the least-recently-accessed tab. Active tabs are never candidates.
+    // If the oldest tab contains a draft or is still answering, try the next
+    // oldest safe tab so the goal can still stay within its two-tab limit.
+    const candidates=members.filter(tab=>tab.id!==currentTabId&&!tab.active)
+      .sort((a,b)=>(Number.isFinite(a.lastAccessed)?a.lastAccessed:Number.POSITIVE_INFINITY)-
+        (Number.isFinite(b.lastAccessed)?b.lastAccessed:Number.POSITIVE_INFINITY)||a.id-b.id);
+    let removed=0;
+    for(const candidate of candidates) {
+      if(members.length<=2)break;
+      const probeJob={id:globalThis.crypto?.randomUUID?.()||String(Date.now()),action:'probe'};
+      let observed;
+      try {
+        observed=(await runDriver(driverScript(),candidate,probeJob,{timeoutMs:5000}))?.result;
+      } catch(error) {
+        await skip(candidate,'probe_error',error);
+        continue;
+      }
+      if(!observed||observed.draft!==false||observed.answering!==false) {
+        await skip(candidate,observed?.draft===true?'draft_present':
+          observed?.answering===true?'assistant_answering':'probe_incomplete');
+        continue;
+      }
+      let current;
+      try {
+        current=await chrome.tabs.get(candidate.id);
+      } catch(error) {
+        await skip(candidate,'candidate_missing',error);
+        continue;
+      }
+      if(!current||current.active||!groupIds.has(current.groupId)||
+        !sameConversationUrl(current.url,candidate.url)) {
+        await skip(candidate,'candidate_changed');
+        continue;
+      }
+      // Recount immediately before removal: the owner may have changed tabs
+      // while the read-only probe ran, or another tab may already have closed.
+      const latest=(await chrome.tabs.query({})).filter(isGoalTab);
+      if(!latest.some(tab=>tab.id===currentTabId&&sameConversationUrl(tab.url,currentChatUrl))) {
+        members=latest;
+        await emit('goal_tab_limit_deferred',{count:members.length,outcome:'deferred',
+          reason:'new_goal_tab_missing'});
+        break;
+      }
+      if(latest.length<=2) {
+        members=latest;
+        break;
+      }
+      if(!latest.some(tab=>tab.id===candidate.id&&groupIds.has(tab.groupId))) {
+        members=latest;
+        continue;
+      }
+      await chrome.tabs.remove(candidate.id);
+      members=latest.filter(tab=>tab.id!==candidate.id);
+      removed++;
+      await emit('goal_tab_closed',{tab_id:candidate.id,count:members.length,outcome:'removed'});
+    }
+    await emit(members.length<=2?'goal_tab_limit_satisfied':'goal_tab_limit_deferred',{
+      count:members.length,removed_count:removed,
+      outcome:members.length<=2?'satisfied':'deferred',
+      ...(members.length>2?{reason:'no_more_safe_candidates'}:{}),
+    });
+  } catch(error) {
+    await emit('goal_tab_limit_error',{outcome:'error',reason:'cleanup_error',
+      error_name:error?.name||'Error'});
+  }
+}
 async function openChatTab(job,{fresh=false}={}) {
   // Reuse only a matching conversation, or a New chat tab whose composer is
   // positively confirmed empty. Never navigate an unrelated ChatGPT tab.
@@ -722,7 +828,7 @@ async function execute(job) {
       evidence_kind:found.evidence_kind,
       execution_evidence:found.execution_evidence==='page_completed'?'page_completed':'unknown'};
   }
-  const tab=exactReconcileTab||await openChatTab(job);
+  let tab=exactReconcileTab||await openChatTab(job);
   if(tab?.blocked) return {status:'blocked',message:tab.message};
   await awaitTab(tab.id);
   if(job.action==='open')return {status:'opened',chat_url:job.chat_url,
@@ -742,6 +848,7 @@ async function execute(job) {
       const observed=probe?.result;
       if(observed?.delivery_evidence==='sent' &&
           (job.action==='start'?validChatUrl(observed.chat_url):sameConversationUrl(observed.chat_url,job.chat_url))) {
+        if(job.action==='start')await enforceGoalTabLimit(job,tab.id,observed.chat_url);
         return {status:'sent',chat_url:observed.chat_url,
           message:'Delivery recovered after frame navigation from a visible per-job marker; no retry'};
       }
@@ -752,6 +859,7 @@ async function execute(job) {
     // A reused "New chat" tab holds someone's unsent draft; nothing was typed
     // there, so start once more in a fresh tab instead of blocking.
     const fresh=await openChatTab(job,{fresh:true});
+    tab=fresh;
     await awaitTab(fresh.id);
     await waitAfterOpening();
     result=await runDriver(script,fresh,{...job,prompt});
@@ -772,6 +880,10 @@ async function execute(job) {
     out.reply_generating=result.result.reply_generating===true;
     out.last_user_text=typeof result.result.last_user_text==='string' ? result.result.last_user_text.slice(0,2000) : null;
   }
+  // Apply the per-goal cap only after the new goal window's prompt is confirmed sent.
+  // This is local Chrome housekeeping, not a Relay job; unrelated groups are untouched.
+  if(job.action==='start'&&out.status==='sent')
+    await enforceGoalTabLimit(job,tab.id,out.chat_url);
   return out;
 }
 async function updatePendingReports(mutator,extra={}) {
