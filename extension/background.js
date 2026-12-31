@@ -660,10 +660,10 @@ function enqueueGoalTabCleanup(goalId) {
     const saved=await api.get(GOAL_CLEANUP_KEY);
     const pending=Array.isArray(saved[GOAL_CLEANUP_KEY])?
       saved[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
-    if(!pending.includes(normalized)) {
-      pending.push(normalized);
-      await api.set({[GOAL_CLEANUP_KEY]:pending.slice(-64)});
-    }
+    // Keep repeated requests as separate markers. A new window for the same
+    // goal may arrive while a cleanup pass is processing the earlier marker.
+    pending.push(normalized);
+    await api.set({[GOAL_CLEANUP_KEY]:pending.slice(-64)});
   }).catch(error=>{
     void recordTelemetry('goal_tab_cleanup_enqueue_error',{
       goal_id:normalized,error_name:error?.name||'Error',
@@ -1013,10 +1013,12 @@ async function closePendingGoalTabsWhenIdle() {
     // without waiting for another window to be opened.
     const queuedGoalIds=localQueue.map(job=>job?.goal_id)
       .filter(id=>typeof id==='string'&&id.trim());
-    const pending=[...new Set([
-      ...(Array.isArray(saved[GOAL_CLEANUP_KEY])?saved[GOAL_CLEANUP_KEY]:[]),
-      ...queuedGoalIds,
-    ].filter(id=>typeof id==='string'&&id.trim()))];
+    const storedPending=Array.isArray(saved[GOAL_CLEANUP_KEY])?
+      saved[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
+    const snapshotCounts=new Map();
+    for(const id of storedPending)snapshotCounts.set(id,(snapshotCounts.get(id)||0)+1);
+    const pending=[...new Set([...storedPending,...queuedGoalIds]
+      .filter(id=>typeof id==='string'&&id.trim()))];
     // Do not start a slow inspection if a locally preloaded window is due now
     // or within the next ten seconds. The scheduled alarm gets first priority.
     const nextDue=localQueue.map(jobScheduleAt).filter(at=>at!==null).sort((a,b)=>a-b)[0];
@@ -1161,7 +1163,26 @@ async function closePendingGoalTabsWhenIdle() {
     if(!polling&&handled<pending.length) {
       for(const goalId of pending.slice(handled))if(!keep.includes(goalId))keep.push(goalId);
     }
-    await api.set({[GOAL_CLEANUP_KEY]:keep.slice(-64)});
+    // Serialize the final reconciliation with new enqueues. Only consume
+    // markers observed at pass start; requests added during this pass survive,
+    // including a second window for a goal currently being cleaned.
+    const persist=goalTabCleanupWrite.then(async()=>{
+      const latest=await api.get(GOAL_CLEANUP_KEY);
+      const current=Array.isArray(latest[GOAL_CLEANUP_KEY])?
+        latest[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()):[];
+      const currentCounts=new Map();
+      for(const id of current)currentCounts.set(id,(currentCounts.get(id)||0)+1);
+      const addedDuringPass=[];
+      for(const [id,count] of currentCounts) {
+        if(count>(snapshotCounts.get(id)||0))addedDuringPass.push(id);
+      }
+      const remaining=[...new Set([...keep,...addedDuringPass])];
+      await api.set({[GOAL_CLEANUP_KEY]:remaining.slice(-64)});
+    });
+    goalTabCleanupWrite=persist.catch(error=>{
+      void event('goal_tab_cleanup_persist_error',null,{error_name:error?.name||'Error'});
+    });
+    await goalTabCleanupWrite;
     await event('goal_tab_cleanup_pass',null,{
       count:pending.length,removed_count:removedTotal,
       outcome:polling?'yielded':keep.length?'deferred':'completed',
