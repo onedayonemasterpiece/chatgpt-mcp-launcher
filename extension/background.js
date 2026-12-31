@@ -1007,9 +1007,16 @@ async function closePendingGoalTabsWhenIdle() {
     if(polling)return;
 
     const saved=await api.get([GOAL_CLEANUP_KEY,LOCAL_TASK_QUEUE_KEY]);
-    const pending=Array.isArray(saved[GOAL_CLEANUP_KEY])?
-      [...new Set(saved[GOAL_CLEANUP_KEY].filter(id=>typeof id==='string'&&id.trim()))]:[];
     const localQueue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
+    // A scheduled goal window may already be preloaded before this release's
+    // first cleanup pass. Its goal_id lets us reconcile an existing group now,
+    // without waiting for another window to be opened.
+    const queuedGoalIds=localQueue.map(job=>job?.goal_id)
+      .filter(id=>typeof id==='string'&&id.trim());
+    const pending=[...new Set([
+      ...(Array.isArray(saved[GOAL_CLEANUP_KEY])?saved[GOAL_CLEANUP_KEY]:[]),
+      ...queuedGoalIds,
+    ].filter(id=>typeof id==='string'&&id.trim()))];
     // Do not start a slow inspection if a locally preloaded window is due now
     // or within the next ten seconds. The scheduled alarm gets first priority.
     const nextDue=localQueue.map(jobScheduleAt).filter(at=>at!==null).sort((a,b)=>a-b)[0];
