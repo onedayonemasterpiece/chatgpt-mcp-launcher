@@ -14,12 +14,14 @@ const LOCAL_REPORT_LIMIT=255;
 const LOCAL_KNOWN_JOB_LIMIT=320;
 const LOCAL_RETENTION_MS=3*24*60*60_000;
 const GOAL_CLEANUP_KEY='launcherGoalTabCleanup';
+const BOOK_CLEANUP_PENDING_KEY='launcherBookTabCleanupPending';
 let polling = false;
 let reportFlushPromise=null;
 let heartbeatPromise=null;
 let pendingReportsWrite=Promise.resolve();
 let goalTabCleanupRunning=false;
 let goalTabCleanupWrite=Promise.resolve();
+let bookTabCleanupWrite=Promise.resolve();
 const api = {get: keys=>chrome.storage.local.get(keys),set: value=>chrome.storage.local.set(value),
   remove:keys=>chrome.storage.local.remove(keys)};
 const TELEMETRY_PREFIX='launcherTelemetryEvent:';
@@ -434,6 +436,16 @@ async function groupChatTab(job,tab) {
     return tab;
   }
 }
+function enqueueBookTabCleanup() {
+  const write=bookTabCleanupWrite.then(async()=>{
+    const saved=await api.get(BOOK_CLEANUP_PENDING_KEY);
+    const pending=Number(saved[BOOK_CLEANUP_PENDING_KEY])||0;
+    if(!pending)await api.set({[BOOK_CLEANUP_PENDING_KEY]:1});
+  }).catch(error=>{
+    void recordTelemetry('book_tab_cleanup_enqueue_error',{error_name:error?.name||'Error'});
+  });
+  bookTabCleanupWrite=write;
+}
 async function openChatTab(job,{fresh=false}={}) {
   // Reuse only a matching conversation, or a New chat tab whose composer is
   // positively confirmed empty. Never navigate an unrelated ChatGPT tab.
@@ -461,6 +473,7 @@ async function openChatTab(job,{fresh=false}={}) {
     }
     if(match) {
       const grouped=await groupChatTab(job,match);
+      if(job.book_task_id)enqueueBookTabCleanup();
       await traceStage('chrome_tabs_update',job,()=>chrome.tabs.update(match.id,{active:true}));
       if(Number.isInteger(match.windowId)) await traceStage('chrome_windows_focus',job,()=>chrome.windows.update(match.windowId,{focused:true}));
       return {...grouped,reused:true};
@@ -468,6 +481,7 @@ async function openChatTab(job,{fresh=false}={}) {
   }
   const tab=await traceStage('chrome_tabs_create',job,()=>chrome.tabs.create({url:job.action==='start'?'https://chatgpt.com/':job.chat_url,active:true}));
   await groupChatTab(job,tab);
+  if(job.book_task_id)enqueueBookTabCleanup();
   // An active tab can still belong to an unfocused Chrome window.
   if(Number.isInteger(tab.windowId)) await traceStage('chrome_windows_focus',job,()=>chrome.windows.update(tab.windowId,{focused:true}));
   return tab;
@@ -873,11 +887,14 @@ async function sendHeartbeat(config) {
     telemetryAcknowledged=batch.end_sequence;
     await api.set({[TELEMETRY_ACK_KEY]:telemetryAcknowledged});
   }
+  const previousSlots=await api.get('serverBookSlots');
   await api.set({lastHeartbeatAt:new Date().toISOString(),
     lastReportedRevision:response.reported_revision||null,
     serverDeviceName:response.device_name||config.deviceId,
     serverBookSlots:Number.isInteger(response.book_slots)?response.book_slots:null,
     lastError:null});
+  if(Number.isInteger(response.book_slots)&&previousSlots.serverBookSlots!==response.book_slots)
+    enqueueBookTabCleanup();
   return version;
 }
 function sendHeartbeatAsync(config,pollId) {
@@ -991,6 +1008,140 @@ async function runLocalTaskQueue(pollId,version=null,config=null) {
     ...(scheduled!==null?{next_scheduled_at:new Date(scheduled).toISOString()}:{})}:
     scheduled!==null?{idle:true,waiting_until:new Date(scheduled).toISOString()}:null;
 }
+async function closeBookImportTabsWhenIdle(bookToken,bookSlots,started) {
+  const result={keep:bookToken>0,removed:0,count:null,reason:null};
+  if(!bookToken)return result;
+  const skip=(tab,reason,error)=>void recordTelemetry('book_tab_cleanup_candidate_skipped',{
+    tab_id:tab.id,reason,error_name:error?.name||undefined,
+  });
+  const readMembers=async()=>{
+    const groups=await chrome.tabGroups.query({});
+    if(polling)return null;
+    const groupIds=new Set(groups.filter(group=>group.title==='Импорт книг'&&Number.isInteger(group.id))
+      .map(group=>group.id));
+    if(!groupIds.size)return {groupIds,members:[]};
+    const tabs=await chrome.tabs.query({});
+    if(polling)return null;
+    return {groupIds,members:tabs.filter(tab=>Number.isInteger(tab?.id)&&
+      groupIds.has(tab.groupId)&&(validChatUrl(tab.url)||isNewChatTab(tab.url)))};
+  };
+  if(polling) {result.reason='browser_busy';return result;}
+  if(!Number.isInteger(bookSlots)||bookSlots<0) {result.reason='book_slots_unknown';return result;}
+  if(typeof chrome.tabGroups?.query!=='function'||typeof chrome.tabs?.query!=='function') {
+    result.reason='tab_groups_unavailable';
+    return result;
+  }
+  try {
+    let snapshot=await readMembers();
+    if(polling||!snapshot) {result.reason='browser_busy';return result;}
+    let members=snapshot.members;
+    result.count=members.length;
+    if(members.length<=bookSlots) {
+      result.keep=false;
+      return result;
+    }
+    while(members.length>bookSlots&&!polling) {
+      const candidates=members.filter(tab=>tab.active!==true&&tab.status==='complete'&&
+        Number.isFinite(tab.lastAccessed))
+        .sort((a,b)=>a.lastAccessed-b.lastAccessed||a.id-b.id);
+      let removedOne=false;
+      for(const candidate of candidates) {
+        if(polling)break;
+        const probeJob={
+          id:globalThis.crypto?.randomUUID?.()||String(Date.now()),
+          action:'probe',local_housekeeping:true,
+        };
+        let observed;
+        try {
+          observed=(await runDriver(driverScript(),candidate,probeJob,{timeoutMs:5000}))?.result;
+        } catch(error) {
+          skip(candidate,'probe_error',error);
+          continue;
+        }
+        if(polling)break;
+        if(!observed||observed.draft!==false||observed.answering!==false) {
+          skip(candidate,observed?.draft===true?'draft_present':
+            observed?.answering===true?'assistant_answering':'probe_incomplete');
+          continue;
+        }
+        let current;
+        try {
+          current=await chrome.tabs.get(candidate.id);
+        } catch(error) {
+          skip(candidate,'candidate_missing',error);
+          continue;
+        }
+        if(polling)break;
+        const sameCandidateUrl=tab=>validChatUrl(candidate.url)?
+          sameConversationUrl(tab?.url,candidate.url):isNewChatTab(candidate.url)&&tab?.url===candidate.url;
+        if(!current||current.active||!sameCandidateUrl(current)||
+          !Number.isFinite(current.lastAccessed)) {
+          skip(candidate,'candidate_changed');
+          continue;
+        }
+        const latest=await readMembers();
+        if(polling||!latest)break;
+        members=latest.members;
+        result.count=members.length;
+        if(members.length<=bookSlots) {
+          result.keep=false;
+          break;
+        }
+        const latestCandidate=members.find(tab=>tab.id===candidate.id);
+        if(!latestCandidate||latestCandidate.active||latestCandidate.lastAccessed!==current.lastAccessed||
+          !sameCandidateUrl(latestCandidate)) {
+          skip(candidate,'candidate_changed');
+          continue;
+        }
+        if(polling)break;
+        await chrome.tabs.remove(candidate.id);
+        result.removed++;
+        removedOne=true;
+        const after=await readMembers();
+        if(polling||!after) {
+          result.reason='browser_busy';
+          result.count=Math.max(0,members.length-1);
+          break;
+        }
+        snapshot=after;
+        members=after.members;
+        result.count=members.length;
+        void recordTelemetry('book_tab_cleanup_closed',{
+          tab_id:candidate.id,count:members.length,outcome:'removed',
+          duration_ms:Date.now()-started,
+        });
+        break;
+      }
+      if(polling) {result.reason='browser_busy';break;}
+      if(result.count!==null&&result.count<=bookSlots) {
+        result.keep=false;
+        break;
+      }
+      if(!removedOne) {
+        result.reason='no_safe_inactive_candidate';
+        break;
+      }
+    }
+    if(polling)result.reason='browser_busy';
+    result.keep=!!result.reason||polling||members.length>bookSlots;
+    result.count=members.length;
+  } catch(error) {
+    result.reason='cleanup_error';
+    result.keep=true;
+    void recordTelemetry('book_tab_cleanup_error',{error_name:error?.name||'Error'});
+  }
+  if(result.keep) {
+    void recordTelemetry('book_tab_cleanup_deferred',{
+      count:result.count??0,outcome:'deferred',reason:result.reason||'remaining_over_limit',
+      duration_ms:Date.now()-started,
+    });
+  } else {
+    void recordTelemetry('book_tab_cleanup_satisfied',{
+      count:result.count??0,outcome:'satisfied',duration_ms:Date.now()-started,
+    });
+  }
+  return result;
+}
 async function closePendingGoalTabsWhenIdle() {
   if(goalTabCleanupRunning||polling)return;
   goalTabCleanupRunning=true;
@@ -1003,10 +1154,10 @@ async function closePendingGoalTabsWhenIdle() {
     tab_id:tab.id,reason,error_name:error?.name||undefined,
   });
   try {
-    await goalTabCleanupWrite;
+    await Promise.all([goalTabCleanupWrite,bookTabCleanupWrite]);
     if(polling)return;
 
-    const saved=await api.get([GOAL_CLEANUP_KEY,LOCAL_TASK_QUEUE_KEY]);
+    const saved=await api.get([GOAL_CLEANUP_KEY,LOCAL_TASK_QUEUE_KEY,BOOK_CLEANUP_PENDING_KEY,'serverBookSlots']);
     const localQueue=Array.isArray(saved[LOCAL_TASK_QUEUE_KEY])?saved[LOCAL_TASK_QUEUE_KEY]:[];
     // A scheduled goal window may already be preloaded before this release's
     // first cleanup pass. Its goal_id lets us reconcile an existing group now,
@@ -1019,6 +1170,9 @@ async function closePendingGoalTabsWhenIdle() {
     for(const id of storedPending)snapshotCounts.set(id,(snapshotCounts.get(id)||0)+1);
     const pending=[...new Set([...storedPending,...queuedGoalIds]
       .filter(id=>typeof id==='string'&&id.trim()))];
+    const bookCleanupToken=Number(saved[BOOK_CLEANUP_PENDING_KEY])||0;
+    const bookSlots=Number.isInteger(saved.serverBookSlots)&&saved.serverBookSlots>=0?
+      saved.serverBookSlots:null;
     // Do not start a slow inspection if a locally preloaded window is due now
     // or within the next ten seconds. The scheduled alarm gets first priority.
     const nextDue=localQueue.map(jobScheduleAt).filter(at=>at!==null).sort((a,b)=>a-b)[0];
@@ -1027,8 +1181,9 @@ async function closePendingGoalTabsWhenIdle() {
       void event('goal_tab_cleanup_pass',null,{count:pending.length,outcome:'yielded',reason:'scheduled_or_queued_work'});
       return;
     }
-    if(!pending.length)return;
-    void event('goal_tab_cleanup_pass',null,{count:pending.length,outcome:'started'});
+    if(!pending.length&&!bookCleanupToken)return;
+    if(pending.length)void event('goal_tab_cleanup_pass',null,{count:pending.length,outcome:'started'});
+    if(bookCleanupToken)void recordTelemetry('book_tab_cleanup_pass',{count:0,outcome:'started'});
 
     const keep=[];
     for(const goalId of pending) {
@@ -1163,6 +1318,9 @@ async function closePendingGoalTabsWhenIdle() {
     if(!polling&&handled<pending.length) {
       for(const goalId of pending.slice(handled))if(!keep.includes(goalId))keep.push(goalId);
     }
+    const bookCleanup=bookCleanupToken?
+      await closeBookImportTabsWhenIdle(bookCleanupToken,bookSlots,started):
+      {keep:false,removed:0,count:null,reason:null};
     // Serialize the final reconciliation with new enqueues. Only consume
     // markers observed at pass start; requests added during this pass survive,
     // including a second window for a goal currently being cleaned.
@@ -1183,9 +1341,24 @@ async function closePendingGoalTabsWhenIdle() {
       void event('goal_tab_cleanup_persist_error',null,{error_name:error?.name||'Error'});
     });
     await goalTabCleanupWrite;
-    await event('goal_tab_cleanup_pass',null,{
+    const persistBook=bookTabCleanupWrite.then(async()=>{
+      const latest=await api.get(BOOK_CLEANUP_PENDING_KEY);
+      const currentToken=Number(latest[BOOK_CLEANUP_PENDING_KEY])||0;
+      if(bookCleanupToken>0&&currentToken===bookCleanupToken&&!bookCleanup.keep&&!polling)
+        await api.set({[BOOK_CLEANUP_PENDING_KEY]:0});
+    });
+    bookTabCleanupWrite=persistBook.catch(error=>{
+      void recordTelemetry('book_tab_cleanup_persist_error',{error_name:error?.name||'Error'});
+    });
+    await bookTabCleanupWrite;
+    if(pending.length)await event('goal_tab_cleanup_pass',null,{
       count:pending.length,removed_count:removedTotal,
       outcome:polling?'yielded':keep.length?'deferred':'completed',
+    });
+    if(bookCleanupToken)await recordTelemetry('book_tab_cleanup_pass',{
+      count:bookCleanup.count??0,removed_count:bookCleanup.removed,
+      outcome:polling?'yielded':bookCleanup.keep?'deferred':'completed',
+      reason:bookCleanup.reason,
     });
   } catch(error) {
     await event('goal_tab_cleanup_pass',null,{
@@ -1313,7 +1486,7 @@ async function poll() {
     void recordTelemetry('poll_end',{poll_id:pollId,duration_ms:Date.now()-pollStarted,
       outcome,job_id:activePoll?.job_id,storage_failures:telemetryStorageFailures});
     polling=false;activePoll=null;
-    if(idleHousekeeping)void goalTabCleanupWrite.then(()=>closePendingGoalTabsWhenIdle());
+    if(idleHousekeeping)void Promise.all([goalTabCleanupWrite,bookTabCleanupWrite]).then(()=>closePendingGoalTabsWhenIdle());
   }
 }
 chrome.runtime.onInstalled.addListener(()=>{void recordTelemetry('runtime_installed');void setAlarm();void armDevReload();void poll();});
@@ -1325,7 +1498,16 @@ chrome.alarms.onAlarm.addListener(alarm=>{
     void poll();
   }
   if(alarm.name===SCHEDULED_ALARM) {void recordTelemetry('alarm_fired',{stage:'scheduled_task'});void poll();}
-  if(alarm.name===REVISION_ALARM) {void recordTelemetry('alarm_fired',{stage:'revision_alarm'});void checkDevReload();}
+  if(alarm.name===REVISION_ALARM) {
+    void recordTelemetry('alarm_fired',{stage:'revision_alarm'});
+    void checkDevReload().then(async result=>{
+      if(result?.reloading)return;
+      const saved=await api.get('serverBookSlots');
+      if(Number.isInteger(saved.serverBookSlots))enqueueBookTabCleanup();
+      await bookTabCleanupWrite;
+      void closePendingGoalTabsWhenIdle();
+    });
+  }
 });
 chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
   (async()=>{

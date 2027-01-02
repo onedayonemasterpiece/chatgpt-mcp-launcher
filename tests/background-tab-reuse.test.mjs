@@ -35,7 +35,7 @@ function fixture(openTabs=[],opts={}) {
   let reads=0;
   const chrome={
     storage:{local:{get:async()=>({...state}),set:async value=>Object.assign(state,value)}},
-    alarms:{create:async(name,info)=>{calls.alarms.push({name,...info});},clear:async name=>{calls.alarms.push({name,cleared:true});},onAlarm:{addListener:()=>{}}},
+    alarms:{create:async(name,info)=>{calls.alarms.push({name,...info});},clear:async name=>{calls.alarms.push({name,cleared:true});},onAlarm:{addListener:fn=>{calls.alarmListener=fn;}}},
     runtime:{getURL:()=>'',reload:()=>{},onInstalled:{addListener:()=>{}},
       onStartup:{addListener:()=>{}},onMessage:{addListener:fn=>{calls.messageListener=fn;}}},
     tabs:{
@@ -143,6 +143,7 @@ function fixture(openTabs=[],opts={}) {
     fetch:opts.fetch||async function(){throw Error('Unexpected fetch');}};
   runInNewContext(source,sandbox,{filename:'background.js',timeout:2000});
   return {execute:sandbox.execute,awaitTab:sandbox.awaitTab,openChatTab:sandbox.openChatTab,
+    closePendingGoalTabsWhenIdle:sandbox.closePendingGoalTabsWhenIdle,
     calls,getReads:()=>reads,sandbox,state,tabs,groups,deadlines,releaseScript:()=>releaseScript?.(opts.releaseValue??[]),
     fireDeadline:()=>{assert.equal(deadlines.size,1);[...deadlines.values()][0]();}};
 }
@@ -868,6 +869,122 @@ test('goal cleanup yields while a queue poll is active and does not hold the que
   await poll;
   assert.deepEqual(f.calls.removed||[],[],
     'a non-idle poll does not restart tab cleanup');
+});
+
+
+test('book-group cleanup reduces Import Books to this Chrome profile book slot count without touching other groups',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:1,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:500},
+    {id:2,url:OTHER,active:false,lastAccessed:now-7*60*60*1000,groupId:500},
+    {id:3,url:'https://chatgpt.com/c/22222222-3333-4444-5555-666666666666',active:false,lastAccessed:now-6*60*60*1000,groupId:500},
+    {id:4,url:'https://chatgpt.com/c/33333333-4444-5555-6666-777777777777',active:false,lastAccessed:now-5*60*60*1000,groupId:500},
+    {id:5,url:'https://chatgpt.com/c/44444444-5555-6666-7777-888888888888',active:false,lastAccessed:now-4*60*60*1000,groupId:500},
+    {id:6,url:'https://chatgpt.com/c/55555555-6666-7777-8888-999999999999',active:true,lastAccessed:now-1000,groupId:500},
+    {id:50,url:'https://chatgpt.com/c/66666666-7777-8888-9999-000000000000',active:false,lastAccessed:now-9*60*60*1000,groupId:501},
+  ],{groups:[
+    {id:500,windowId:3,title:'Импорт книг',color:'green'},
+    {id:501,windowId:3,title:'Other Group',color:'red'},
+  ],state:{serverBookSlots:4,launcherBookTabCleanupPending:1}});
+  await f.sandbox.closePendingGoalTabsWhenIdle();
+  assert.deepEqual(f.calls.removed,[1,2],'only the two oldest safe book tabs are removed');
+  assert.equal([3,4,5,6].every(id=>f.tabs.has(id)),true,'four newest stream tabs remain');
+  assert.ok(f.tabs.has(50),'tabs outside the Import Books group are untouched');
+  assert.equal(f.state.launcherBookTabCleanupPending,0,'satisfied local cleanup marker is cleared');
+});
+
+test('book cleanup skips draft and generating tabs but continues to later safe candidates',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:10,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:600},
+    {id:11,url:OTHER,active:false,lastAccessed:now-7*60*60*1000,groupId:600},
+    {id:12,url:'https://chatgpt.com/c/22222222-3333-4444-5555-666666666666',active:false,lastAccessed:now-6*60*60*1000,groupId:600},
+    {id:13,url:'https://chatgpt.com/c/33333333-4444-5555-6666-777777777777',active:false,lastAccessed:now-5*60*60*1000,groupId:600},
+    {id:14,url:'https://chatgpt.com/c/44444444-5555-6666-7777-888888888888',active:true,lastAccessed:now-1000,groupId:600},
+  ],{groups:[{id:600,windowId:3,title:'Импорт книг',color:'green'}],probeByTab:{
+    10:{draft:true,answering:false},
+    11:{draft:false,answering:true},
+    12:{draft:false,answering:false},
+    13:{draft:false,answering:false},
+  },state:{serverBookSlots:3,launcherBookTabCleanupPending:1}});
+  await f.sandbox.closePendingGoalTabsWhenIdle();
+  assert.deepEqual(f.calls.removed,[12,13]);
+  assert.ok(f.tabs.has(10)&&f.tabs.has(11)&&f.tabs.has(14),
+    'draft-bearing, generating and active tabs are always preserved');
+  assert.equal(f.state.launcherBookTabCleanupPending,0);
+});
+
+
+test('book group counts inactive New chat tabs toward the slot cap',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:40,url:'https://chatgpt.com/',active:false,lastAccessed:now-8*60*60*1000,groupId:900},
+    {id:41,url:CHAT,active:false,lastAccessed:now-7*60*60*1000,groupId:900},
+    {id:42,url:OTHER,active:true,lastAccessed:now-1000,groupId:900},
+  ],{groups:[{id:900,windowId:3,title:'Импорт книг',color:'green'}],
+    state:{serverBookSlots:2,launcherBookTabCleanupPending:1}});
+  await f.sandbox.closePendingGoalTabsWhenIdle();
+  assert.deepEqual(f.calls.removed,[40],
+    'the oldest inactive New chat placeholder counts as one stream tab and can be safely closed');
+  assert.ok(f.tabs.has(41)&&f.tabs.has(42));
+  assert.equal(f.state.launcherBookTabCleanupPending,0);
+});
+
+test('book cleanup defers when stream capacity is unknown and the revision alarm retries locally',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:20,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:700},
+    {id:21,url:OTHER,active:false,lastAccessed:now-7*60*60*1000,groupId:700},
+    {id:22,url:THIRD,active:false,lastAccessed:now-6*60*60*1000,groupId:700},
+  ],{groups:[{id:700,windowId:3,title:'Импорт книг',color:'green'}],
+    state:{launcherBookTabCleanupPending:1}});
+  await f.sandbox.closePendingGoalTabsWhenIdle();
+  assert.deepEqual(f.calls.removed||[],[],'unknown slot count is never guessed');
+  assert.equal(f.state.launcherBookTabCleanupPending,1,'deferred work remains durable');
+  f.state.serverBookSlots=2;
+  f.calls.alarmListener({name:'chatgpt-mcp-launcher-revision'});
+  await waitFor(()=>f.calls.removed?.length===1,'existing local revision alarm retries book housekeeping');
+  assert.deepEqual(f.calls.removed,[20]);
+  assert.equal(f.state.launcherBookTabCleanupPending,0);
+});
+
+test('book cleanup yields when a queue poll starts during its probe without removing a tab',async()=>{
+  let resolvePoll,pollRequested=false;
+  const now=Date.now();
+  const f=fixture([
+    {id:30,url:CHAT,active:false,lastAccessed:now-8*60*60*1000,groupId:800},
+    {id:31,url:OTHER,active:false,lastAccessed:now-7*60*60*1000,groupId:800},
+    {id:32,url:THIRD,active:false,lastAccessed:now-6*60*60*1000,groupId:800},
+  ],{groups:[{id:800,windowId:3,title:'Импорт книг',color:'green'}],hangAt:1,
+    state:{serverBookSlots:2,launcherBookTabCleanupPending:1,
+      config:{url:'https://relay.example',token:'device',deviceId:'fregat',enabled:true}},
+    fetch:async(url)=>url.includes('/device/poll')?new Promise(resolve=>{
+      pollRequested=true;
+      resolvePoll=()=>resolve({ok:true,json:async()=>({job:null,jobs:[],reason:'queue_empty'})});
+    }):({ok:true,json:async()=>({ok:true,reported_revision:null})})});
+  f.sandbox.runningVersion=async()=>({update_state:'current'});
+  const cleanup=f.sandbox.closePendingGoalTabsWhenIdle();
+  await waitFor(()=>f.calls.injections.length===1);
+  const poll=f.sandbox.poll();
+  await waitFor(()=>pollRequested);
+  f.releaseScript();
+  await cleanup;
+  assert.deepEqual(f.calls.removed||[],[],
+    'normal queue polling preempts book cleanup before chrome.tabs.remove');
+  assert.equal(f.state.launcherBookTabCleanupPending,1,
+    'deferred book cleanup remains pending for a later idle interval');
+  resolvePoll();
+  await poll;
+  assert.deepEqual(f.calls.removed||[],[]);
+});
+
+test('opening a book conversation enqueues only a local cleanup marker and never probes before delivery completes',async()=>{
+  const f=fixture([],{state:{serverBookSlots:4}});
+  const tab=await f.sandbox.openChatTab({action:'start',book_task_id:'book-one'},{fresh:true});
+  assert.equal(tab.id,100);
+  await waitFor(()=>f.state.launcherBookTabCleanupPending===1);
+  assert.deepEqual(f.calls.removed||[],[]);
+  assert.equal(f.calls.injections.length,0,'opening a tab does not synchronously run cleanup');
 });
 
 test('book Stop also groups an already-open book conversation',async()=>{
