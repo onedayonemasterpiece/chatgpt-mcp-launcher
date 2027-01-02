@@ -914,6 +914,22 @@ test('book cleanup skips draft and generating tabs but continues to later safe c
   assert.equal(f.state.launcherBookTabCleanupPending,0);
 });
 
+
+test('book group counts inactive New chat tabs toward the slot cap',async()=>{
+  const now=Date.now();
+  const f=fixture([
+    {id:40,url:'https://chatgpt.com/',active:false,lastAccessed:now-8*60*60*1000,groupId:900},
+    {id:41,url:CHAT,active:false,lastAccessed:now-7*60*60*1000,groupId:900},
+    {id:42,url:OTHER,active:true,lastAccessed:now-1000,groupId:900},
+  ],{groups:[{id:900,windowId:3,title:'Импорт книг',color:'green'}],
+    state:{serverBookSlots:2,launcherBookTabCleanupPending:1}});
+  await f.sandbox.closePendingGoalTabsWhenIdle();
+  assert.deepEqual(f.calls.removed,[40],
+    'the oldest inactive New chat placeholder counts as one stream tab and can be safely closed');
+  assert.ok(f.tabs.has(41)&&f.tabs.has(42));
+  assert.equal(f.state.launcherBookTabCleanupPending,0);
+});
+
 test('book cleanup defers when stream capacity is unknown and the revision alarm retries locally',async()=>{
   const now=Date.now();
   const f=fixture([
