@@ -246,10 +246,18 @@ export class FileQueue {
     const until=this.#state.book_cycles[taskId]?.resume_at;
     return until>now?new Date(until).toISOString():null;
   }
+  #bookCycleWorking(task,job=this.#state.jobs.find(item=>item.id===task?.job_id)||
+      this.#state.request_receipts.find(receipt=>receipt.job.id===task?.job_id)?.job) {
+    return task?.state==='active'&&(!job||
+      !(task.activity?.state==='finalized'&&this.#bookTurnReleased(job))&&
+      (task.activity?.state==='processing'||this.#unfinishedBookTurns(task).length>0));
+  }
   #bookResting(taskId,now=this.now()) {
     const cycle=this.#state.book_cycles[taskId];
+    const task=this.#state.book_tasks.find(item=>item.id===taskId);
+    // Keep an issued reader visible until its current turn has actually settled.
     return !!cycle && (cycle.resume_at>now ||
-      (!cycle.resume_at && now-cycle.started_at>=this.bookWorkMs));
+      (!cycle.resume_at && now-cycle.started_at>=this.bookWorkMs && !this.#bookCycleWorking(task)));
   }
   #bookPaused(taskId,now=this.now()) {
     if(this.#state.book_tasks.some(t=>t.id===taskId)&&
@@ -293,9 +301,7 @@ export class FileQueue {
       const task=this.#state.book_tasks.find(task=>task.id===taskId);
       const job=this.#state.jobs.find(job=>job.id===task?.job_id)||
         this.#state.request_receipts.find(r=>r.job.id===task?.job_id)?.job;
-      const working=task?.state==='active'&&(!job||
-        !(task.activity?.state==='finalized'&&this.#bookTurnReleased(job))&&
-        (task.activity?.state==='processing'||this.#unfinishedBookTurns(task).length>0));
+      const working=this.#bookCycleWorking(task,job);
       const lastWork=Math.max(Date.parse(job?.model_finished_at||job?.reported_at||job?.created_at||''),
         Date.parse(task?.activity?.last_operation_at||job?.created_at||''));
       if(!cycle.resume_at&&!working&&now-lastWork>=90*60_000) { // idle time can satisfy rest only before one is assigned

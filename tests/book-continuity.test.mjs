@@ -1884,3 +1884,27 @@ test('the first owner-scoped activity title is retained and used by a silent rep
   assert.equal(next?.action,'start');
   assert.match(next.prompt,/«Authoritative RKB title»/);
 });
+
+test('an elapsed book work window lets an issued turn finish before starting its rest',async t=>{
+  const f=await fixture(t,{bookWorkMs:60_000});
+  const first=await f.start();await f.deliver(first);
+  await f.q.modelReport({job_id:first.job_id,status:'started'});
+  await f.activity(first,'processing');
+  f.advance(60_001);
+  await f.q.tick();
+
+  assert.equal(f.q.bookPower().active_books,1,
+    'an outstanding issued reader remains visible to #driveBooks after the work window expires');
+  let saved=JSON.parse(await readFile(f.file,'utf8'));
+  assert.equal(saved.book_cycles[first.job_id].resume_at,undefined,
+    'rest must not start while the exact reader turn is still processing');
+
+  await f.q.modelReport({job_id:first.job_id,status:'done'});
+  await f.activity(first,'staged',new Date(f.now()).toISOString(),14,14);
+  f.advance(1);
+  await f.q.tick();
+  saved=JSON.parse(await readFile(f.file,'utf8'));
+  assert.ok(saved.book_cycles[first.job_id].resume_at>f.now(),
+    'the existing one-hour rest begins only after the issued turn becomes idle');
+  assert.equal(f.q.bookPower().active_books,0);
+});
