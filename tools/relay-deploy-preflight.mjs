@@ -1,10 +1,10 @@
 /**
  * Classify persisted Relay queue records before a guarded backend restart.
  *
- * Relay persists local_batch plus delivery/action evidence; execution is
- * derived by the status API and is not a field in queue.json. Only an
- * explicitly local batch with no delivered chat/thread URL and an empty
- * model-action event list is safe to carry through a backend restart.
+ * Relay persists local_batch and delivery/action evidence; execution is
+ * derived by the status API and is not a field in queue.json. A claimed local
+ * batch with no conversation/thread address or model report is still only
+ * preloaded in Chrome and is safe to carry through a backend restart.
  */
 export function inspectRelayDeployQueue(state) {
   if (!state || !Array.isArray(state.jobs)) {
@@ -16,10 +16,11 @@ export function inspectRelayDeployQueue(state) {
   const queuedWork = queued.filter(job => job.action !== 'close');
   const isPreloadedLocalBatch = job =>
     job.local_batch === true &&
+    job.status === 'claimed' &&
     !job.chat_url &&
+    !job.result_chat_url &&
     !job.slack_thread_url &&
-    Array.isArray(job.model_action_events) &&
-    job.model_action_events.length === 0;
+    !job.model_status;
   const localBatch = claimed.filter(job =>
     job.action !== 'close' && isPreloadedLocalBatch(job));
   const blocking = claimed.filter(job =>
