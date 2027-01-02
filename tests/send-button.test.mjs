@@ -210,17 +210,16 @@ test('one click fallback is used only when Space does not activate the focused c
  assert.equal(f.state.clicks,1,'the prompt is submitted once after the toggle is verified');
 });
 
-test('a missing reasoning toggle blocks the prompt before Send or form submission',async()=>{
+test('a missing optional reasoning toggle does not block a verified prompt submission',async()=>{
  const f=fixture({reasoning:null});
- const prompt='do not send without verified reasoning mode';
+ const prompt='continue with ChatGPT current reasoning setting';
  const result=await f.run({action:'start',prompt,effort:'auto'});
- assert.equal(result.status,'blocked',JSON.stringify(result));
- assert.match(result.message,/«Размышление» control was not found/i);
- assert.equal(f.state.clicks,0);
+ assert.equal(result.status,'sent',JSON.stringify(result));
+ assert.match(result.message,/Reasoning control was not found in this composer/i);
+ assert.equal(f.state.clicks,1,'the existing unique Send control submits exactly once');
  assert.equal(f.state.nativeSubmits,0);
- assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0);
- assert.ok(f.state.elapsedMs>=12000,'absence is confirmed only after the delayed recheck');
- assert.equal(f.editor.innerText,prompt,'the prompt remains an unsent draft');
+ assert.equal(f.state.reasoningKeydowns+f.state.reasoningClicks,0,'no absent or guessed control is activated');
+ assert.ok(f.state.elapsedMs>=12000,'the existing bounded hydration recheck is preserved');
 });
 
 test('unknown reasoning toggle state blocks sending instead of guessing',async()=>{
