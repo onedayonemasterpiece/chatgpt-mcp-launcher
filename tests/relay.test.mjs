@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {makeRelay} from '../relay/server.mjs';
 import {validChatUrl} from '../relay/queue.mjs';
+import {inspectRelayDeployQueue} from '../tools/relay-deploy-preflight.mjs';
 
 const token='test_mcp_00000000000000000000000001';
 const deviceToken='test_device_00000000000000000001';
@@ -100,4 +101,25 @@ test('URL validation rejects untrusted destinations',()=>{
   'https://user@chatgpt.com/c/abc','javascript:alert(1)']) {
   assert.equal(validChatUrl(url),false,url);
  }
+});
+
+
+test('deploy preflight preserves unsent durable local batch claims but blocks foreground claims',()=>{
+ const result=inspectRelayDeployQueue({jobs:[
+  {id:'local',status:'claimed',action:'start',local_batch:true,execution:'not_started',chat_id:null,slack_thread_url:null},
+  {id:'started-local',status:'claimed',action:'start',local_batch:true,execution:'started',chat_id:'already-delivered'},
+  {id:'thread-local',status:'claimed',action:'start',local_batch:true,execution:'not_started',chat_id:null,slack_thread_url:'thread-delivered'},
+  {id:'foreground',status:'claimed',action:'continue',local_batch:false,execution:'started'},
+  {id:'queued',status:'queued',action:'start',local_batch:false},
+  {id:'close-queued',status:'queued',action:'close'},
+  {id:'close-claimed',status:'claimed',action:'close'}
+ ]});
+ assert.deepEqual(result.localBatch.map(job=>job.id),['local']);
+ assert.deepEqual(result.blocking.map(job=>job.id),['started-local','thread-local','foreground']);
+ assert.deepEqual(result.queuedWork.map(job=>job.id),['queued']);
+ assert.equal(result.legacyClose,2);
+});
+
+test('deploy preflight rejects an invalid persisted queue schema',()=>{
+ assert.throws(()=>inspectRelayDeployQueue({jobs:null}),/Invalid existing queue schema/);
 });
