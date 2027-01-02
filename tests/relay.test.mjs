@@ -107,6 +107,7 @@ test('URL validation rejects untrusted destinations',()=>{
 test('deploy preflight preserves unsent durable local batch claims but blocks delivered foreground work',()=>{
  const result=inspectRelayDeployQueue({jobs:[
   {id:'local',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:null,model_action_events:[]},
+  {id:'future-goal',status:'claimed',action:'start',local_batch:true,goal_id:'review',goal_lane_id:'review',scheduled_at:new Date(Date.now()+60_000).toISOString(),chat_url:null,slack_thread_url:null},
   {id:'chat',status:'claimed',action:'start',local_batch:true,chat_url:'https://chatgpt.com/c/already-delivered',slack_thread_url:null,model_action_events:[]},
   {id:'thread',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:'thread-delivered',model_action_events:[]},
   {id:'event',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:null,model_action_events:[{kind:'started'}]},
@@ -116,7 +117,7 @@ test('deploy preflight preserves unsent durable local batch claims but blocks de
   {id:'close-queued',status:'queued',action:'close'},
   {id:'close-claimed',status:'claimed',action:'close'}
  ]});
- assert.deepEqual(result.localBatch.map(job=>job.id),['local']);
+ assert.deepEqual(result.localBatch.map(job=>job.id),['local','future-goal']);
  assert.deepEqual(result.blocking.map(job=>job.id),['chat','thread','event','legacy','foreground']);
  assert.deepEqual(result.queuedWork.map(job=>job.id),['queued']);
  assert.equal(result.legacyClose,2);
