@@ -274,7 +274,7 @@
         return {ok:false,message:'The composer changed while waiting for the «Размышление» control'};
       found=reasoningToggle(target);
     }
-    if(found.missing) return {ok:false,message:'The «Размышление» control was not found after a 12-second recheck'};
+    if(found.missing) return {ok:true,missing:true};
     if(found.blocked) return {ok:false,message:found.blocked};
     const {control,label}=found;
     let enabled=reasoningEnabledState(control,label);
