@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {FileQueue} from '../relay/queue.mjs';
 import {makeRelay} from '../relay/server.mjs';
+import {inspectRelayDeployQueue} from '../tools/relay-deploy-preflight.mjs';
 
 const DEVICE='d'.repeat(32);
 const CHAT_OLD='https://chatgpt.com/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -383,4 +384,16 @@ test('persistent goal does not enqueue a successor while its previous delivery i
   assert.notEqual(resumed.lanes[0].last_job_id,first.id);
   const second=await f.queue.claim('desktop');
   assert.equal(second.id,resumed.lanes[0].last_job_id);
+});
+
+
+test('deploy preflight accepts claimed local batches using persisted Relay delivery fields',()=>{
+  const preloaded={id:'preloaded-goal',action:'start',status:'claimed',local_batch:true,
+    chat_url:null,result_chat_url:null,slack_thread_url:null};
+  const delivered={...preloaded,id:'delivered',chat_url:CHAT_ONE};
+  const modelStarted={...preloaded,id:'model-started',model_status:'started'};
+  const result=inspectRelayDeployQueue({jobs:[preloaded,delivered,modelStarted]});
+  assert.deepEqual(result.localBatch,[preloaded]);
+  assert.deepEqual(result.blocking,[delivered,modelStarted]);
+  assert.deepEqual(result.queuedWork,[]);
 });
