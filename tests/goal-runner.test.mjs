@@ -389,6 +389,8 @@ test('persistent goal does not enqueue a successor while its previous delivery i
 
 test('deploy preflight accepts claimed local batches using persisted Relay delivery fields',()=>{
   const preloaded={id:'preloaded-goal',action:'start',status:'claimed',local_batch:true,
+    goal_id:'scheduled-goal',goal_lane_id:'main',
+    scheduled_at:new Date(Date.now()+60_000).toISOString(),
     chat_url:null,result_chat_url:null,slack_thread_url:null};
   const delivered={...preloaded,id:'delivered',chat_url:CHAT_ONE};
   const modelStarted={...preloaded,id:'model-started',model_status:'started'};
