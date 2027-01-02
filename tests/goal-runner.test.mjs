@@ -354,3 +354,33 @@ test('scheduled claim status distinguishes Relay queue, local preload, and their
   assert.match(expired.message,/3-day local batch retention window/);
   assert.doesNotMatch(expired.message,/15 minutes/);
 });
+
+
+test('persistent goal does not enqueue a successor while its previous delivery is needs_review',async t=>{
+  const f=await fixture(t);
+  const goal=await f.queue.goalSet({
+    goal_id:'ambiguous-delivery-goal',goal_prompt:GOAL_PROMPT,interval_minutes:5,lanes:[{id:'main'}]
+  });
+  const first=await f.queue.claim('desktop');
+  assert.equal(first.id,goal.lanes[0].last_job_id);
+  await f.queue.report('desktop',{job_id:first.id,status:'needs_review',
+    message:'Browser delivery was interrupted; the prompt may or may not have been sent'});
+  assert.equal(f.queue.status(first.id).status,'needs_review');
+
+  // A due interval cannot turn the existing uncertain delivery into a second prompt.
+  f.advance(5*60_000+1);
+  await f.queue.tickGoals();
+  const held=f.queue.goalStatus('ambiguous-delivery-goal');
+  assert.equal(held.lanes[0].last_job_id,first.id);
+  assert.equal(held.lanes[0].run_count,1);
+  assert.equal(await f.queue.claim('desktop'),null);
+
+  // The existing model-report path resolves delivery; ordinary cadence then resumes.
+  await f.queue.modelReport({job_id:first.id,status:'started',summary:'Original goal prompt is now confirmed in ChatGPT'});
+  f.advance(5*60_000+1);
+  await f.queue.tickGoals();
+  const resumed=f.queue.goalStatus('ambiguous-delivery-goal');
+  assert.notEqual(resumed.lanes[0].last_job_id,first.id);
+  const second=await f.queue.claim('desktop');
+  assert.equal(second.id,resumed.lanes[0].last_job_id);
+});
