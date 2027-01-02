@@ -1080,7 +1080,8 @@ export class FileQueue {
       for(const lane of goal.lanes) {
         if(lane.done_at)continue;
         const previous=lane.last_job_id&&this.#state.jobs.find(job=>job.id===lane.last_job_id);
-        if(previous&&['queued','claimed'].includes(previous.status))continue;
+        // An uncertain send stays on the same job until existing reconciliation resolves it.
+        if(previous&&['queued','claimed','needs_review'].includes(previous.status))continue;
         const sequence=(lane.run_count||0)+1;
         try {
           const job=await this.#enqueue({action:'start',prompt:this.#goalPrompt(goal,lane),
