@@ -104,18 +104,20 @@ test('URL validation rejects untrusted destinations',()=>{
 });
 
 
-test('deploy preflight preserves unsent durable local batch claims but blocks foreground claims',()=>{
+test('deploy preflight preserves unsent durable local batch claims but blocks delivered foreground work',()=>{
  const result=inspectRelayDeployQueue({jobs:[
-  {id:'local',status:'claimed',action:'start',local_batch:true,execution:'not_started',chat_id:null,slack_thread_url:null},
-  {id:'started-local',status:'claimed',action:'start',local_batch:true,execution:'started',chat_id:'already-delivered'},
-  {id:'thread-local',status:'claimed',action:'start',local_batch:true,execution:'not_started',chat_id:null,slack_thread_url:'thread-delivered'},
-  {id:'foreground',status:'claimed',action:'continue',local_batch:false,execution:'started'},
+  {id:'local',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:null,model_action_events:[]},
+  {id:'chat',status:'claimed',action:'start',local_batch:true,chat_url:'https://chatgpt.com/c/already-delivered',slack_thread_url:null,model_action_events:[]},
+  {id:'thread',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:'thread-delivered',model_action_events:[]},
+  {id:'event',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:null,model_action_events:[{kind:'started'}]},
+  {id:'legacy',status:'claimed',action:'start',local_batch:true,chat_url:null,slack_thread_url:null},
+  {id:'foreground',status:'claimed',action:'continue',local_batch:false,chat_url:'https://chatgpt.com/c/foreground',model_action_events:[]},
   {id:'queued',status:'queued',action:'start',local_batch:false},
   {id:'close-queued',status:'queued',action:'close'},
   {id:'close-claimed',status:'claimed',action:'close'}
  ]});
  assert.deepEqual(result.localBatch.map(job=>job.id),['local']);
- assert.deepEqual(result.blocking.map(job=>job.id),['started-local','thread-local','foreground']);
+ assert.deepEqual(result.blocking.map(job=>job.id),['chat','thread','event','legacy','foreground']);
  assert.deepEqual(result.queuedWork.map(job=>job.id),['queued']);
  assert.equal(result.legacyClose,2);
 });
