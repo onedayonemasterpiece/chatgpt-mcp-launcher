@@ -213,9 +213,6 @@ function installBrowserActivityTelemetry() {
 installBrowserActivityTelemetry();
 void recordTelemetry('worker_boot');
 void captureBrowserSnapshot('worker_boot');
-void api.get('serverBookSlots').then(saved=>{
-  if(Number.isInteger(saved.serverBookSlots))enqueueBookTabCleanup();
-}).catch(()=>{});
 
 function validateBase(value) {
   const u = new URL(value);
@@ -443,7 +440,7 @@ function enqueueBookTabCleanup() {
   const write=bookTabCleanupWrite.then(async()=>{
     const saved=await api.get(BOOK_CLEANUP_PENDING_KEY);
     const pending=Number(saved[BOOK_CLEANUP_PENDING_KEY])||0;
-    await api.set({[BOOK_CLEANUP_PENDING_KEY]:pending+1});
+    if(!pending)await api.set({[BOOK_CLEANUP_PENDING_KEY]:1});
   }).catch(error=>{
     void recordTelemetry('book_tab_cleanup_enqueue_error',{error_name:error?.name||'Error'});
   });
@@ -1026,7 +1023,7 @@ async function closeBookImportTabsWhenIdle(bookToken,bookSlots,started) {
     const tabs=await chrome.tabs.query({});
     if(polling)return null;
     return {groupIds,members:tabs.filter(tab=>Number.isInteger(tab?.id)&&
-      groupIds.has(tab.groupId)&&validChatUrl(tab.url))};
+      groupIds.has(tab.groupId)&&(validChatUrl(tab.url)||isNewChatTab(tab.url)))};
   };
   if(polling) {result.reason='browser_busy';return result;}
   if(!Number.isInteger(bookSlots)||bookSlots<0) {result.reason='book_slots_unknown';return result;}
@@ -1075,7 +1072,9 @@ async function closeBookImportTabsWhenIdle(bookToken,bookSlots,started) {
           continue;
         }
         if(polling)break;
-        if(!current||current.active||!sameConversationUrl(current.url,candidate.url)||
+        const sameCandidateUrl=tab=>validChatUrl(candidate.url)?
+          sameConversationUrl(tab?.url,candidate.url):isNewChatTab(candidate.url)&&tab?.url===candidate.url;
+        if(!current||current.active||!sameCandidateUrl(current)||
           !Number.isFinite(current.lastAccessed)) {
           skip(candidate,'candidate_changed');
           continue;
@@ -1090,7 +1089,7 @@ async function closeBookImportTabsWhenIdle(bookToken,bookSlots,started) {
         }
         const latestCandidate=members.find(tab=>tab.id===candidate.id);
         if(!latestCandidate||latestCandidate.active||latestCandidate.lastAccessed!==current.lastAccessed||
-          !sameConversationUrl(latestCandidate.url,candidate.url)) {
+          !sameCandidateUrl(latestCandidate)) {
           skip(candidate,'candidate_changed');
           continue;
         }
@@ -1501,7 +1500,13 @@ chrome.alarms.onAlarm.addListener(alarm=>{
   if(alarm.name===SCHEDULED_ALARM) {void recordTelemetry('alarm_fired',{stage:'scheduled_task'});void poll();}
   if(alarm.name===REVISION_ALARM) {
     void recordTelemetry('alarm_fired',{stage:'revision_alarm'});
-    void checkDevReload().then(result=>{if(!result?.reloading)void closePendingGoalTabsWhenIdle();});
+    void checkDevReload().then(async result=>{
+      if(result?.reloading)return;
+      const saved=await api.get('serverBookSlots');
+      if(Number.isInteger(saved.serverBookSlots))enqueueBookTabCleanup();
+      await bookTabCleanupWrite;
+      void closePendingGoalTabsWhenIdle();
+    });
   }
 });
 chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
