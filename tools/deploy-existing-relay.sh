@@ -22,20 +22,14 @@ grep -Fq 'Managed by chatgpt-launcher/tools/install-service.sh' "$UNIT" || { ech
 "$NODE" --check "$ROOT/relay/server.mjs"
 "$NODE" --check "$ROOT/relay/queue.mjs"
 if [[ -f "$STATE" ]]; then
-  LAUNCHER_EXISTING_QUEUE="$STATE" "$NODE" --input-type=module - <<'JS'
+  LAUNCHER_EXISTING_QUEUE="$STATE" LAUNCHER_DEPLOY_PREFLIGHT="$ROOT/tools/relay-deploy-preflight.mjs" "$NODE" --input-type=module - <<'JS'
 import {readFileSync} from 'node:fs';
-const s=JSON.parse(readFileSync(process.env.LAUNCHER_EXISTING_QUEUE,'utf8'));
-if(!Array.isArray(s.jobs))throw new Error('Invalid existing queue schema');
-const queued=s.jobs.filter(j=>j.status==='queued');
-const claimed=s.jobs.filter(j=>j.status==='claimed');
-// Legacy server-side close jobs are optional housekeeping. The new Relay prunes them on load;
-// only claimed foreground work is a reason to defer deployment.
-const queuedWork=queued.filter(j=>j.action!=='close');
-const blocking=claimed.filter(j=>j.action!=='close');
-const legacyClose=queued.length-queuedWork.length+claimed.length-blocking.length;
-if(blocking.length)throw new Error('Refusing to interrupt '+blocking.length+' claimed work job(s)');
-// Foreground jobs remain durable in this same queue file, backed up below.
-console.log('Preflight: no claimed work jobs; preserving '+queuedWork.length+' queued job(s); pruning '+legacyClose+' legacy close housekeeping record(s)');
+import {pathToFileURL} from 'node:url';
+const {inspectRelayDeployQueue}=await import(pathToFileURL(process.env.LAUNCHER_DEPLOY_PREFLIGHT).href);
+const state=JSON.parse(readFileSync(process.env.LAUNCHER_EXISTING_QUEUE,'utf8'));
+const preflight=inspectRelayDeployQueue(state);
+if(preflight.blocking.length)throw new Error('Refusing to interrupt '+preflight.blocking.length+' claimed foreground work job(s)');
+console.log('Preflight: no claimed foreground work jobs; preserving '+preflight.queuedWork.length+' queued job(s) and '+preflight.localBatch.length+' preloaded local batch job(s); pruning '+preflight.legacyClose+' legacy close housekeeping record(s)');
 JS
 fi
 mkdir -p -m 0700 "$BACKUP_DIR"
